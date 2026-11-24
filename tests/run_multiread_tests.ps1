@@ -1,7 +1,8 @@
 param(
     [string]$OutputDirectory = 'tests/build/fat32-multiread-20261116/tests',
     [string[]]$Cases = @('default', 'fat_legacy', 'fat_only', 'fat_lfn', 'exfat_only', 'exfat_freefile', 'lfn_exfat', 'focused', 'backend', 'integration', 'deferred_directory'),
-    [switch]$ReadSessionQuery
+    [switch]$ReadSessionQuery,
+    [switch]$DebugDiagnostics
 )
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
@@ -13,6 +14,7 @@ try {
         $directory = "$OutputDirectory/$variant"
         New-Item -ItemType Directory -Force $directory | Out-Null
         $flags = '/DAFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT=2'
+        if ($DebugDiagnostics) { $flags += ' /DAFATFS_DEBUG' }
         if ($ReadSessionQuery) { $flags += ' /DAFATFS_READ_SESSION_QUERY=1' }
         $source = 'tests/test_exfat.c lib/asyncfatfs.c lib/fat_standard.c'
         if ($variant -in @('default', 'fat_legacy', 'fat_only', 'focused', 'deferred_directory')) { $flags += ' /DTEST_FAT_ONLY' }

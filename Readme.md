@@ -45,6 +45,11 @@ the `sdcard_reset()` cancellation contract before mounting another card.
 
 ### Implementing AsyncFatFS
 
+The [Arduino/STM32 SD benchmark](examples/sd_benchmark/README.md) provides binary
+read/write measurements with AsyncFatFS, including partial transfers, final sync,
+data verification and a native STM32 SPI SD driver. Its PlatformIO project lives in
+`examples/sd_benchmark`.
+
 The API for both AsyncFatFS itself, as well as the required driver functions for the storage backend, is
 [documented here](doc/Using_asyncfatfs.md).
 

@@ -190,7 +190,31 @@ int main(void)
     // forcing dirty pages out, leaving a publishing create stalled forever.
     afatfs.openFiles[0].operation.active = AFATFS_FILE_OPERATION_CREATE_FILE;
     afatfs.openFiles[0].operation.state.createFile.phase = AFATFS_CREATEFILE_PHASE_WRITE_FILE_ENTRY;
+    // Create the one-reusable-page condition explicitly for any cache size.
+    // Three dirty pages alone only create this pressure with a four-page cache.
+    bool pressureLocks[AFATFS_NUM_CACHE_SECTORS] = {false};
+    unsigned reusablePages = 0;
+    for (unsigned index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
+        afatfsCacheBlockDescriptor_t *entry = &afatfs.cacheDescriptor[index];
+        if (!entry->locked && !entry->retainCount &&
+            (entry->state == AFATFS_CACHE_STATE_EMPTY || entry->state == AFATFS_CACHE_STATE_IN_SYNC)) {
+            if (reusablePages > 0) {
+                entry->locked = true;
+                pressureLocks[index] = true;
+            }
+            reusablePages++;
+        }
+    }
+    assert(reusablePages > 0);
     assert(!afatfs_deferBackgroundFlush());
+    for (unsigned index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
+        if (pressureLocks[index]) {
+            afatfs.cacheDescriptor[index].locked = false;
+        }
+    }
+    if (reusablePages >= 2) {
+        assert(afatfs_deferBackgroundFlush());
+    }
     // The directory safeguard must not disable existing FAT allocation batching.
     afatfs.openFiles[0].type = AFATFS_FILE_TYPE_NORMAL;
     afatfs.openFiles[0].operation.active = AFATFS_FILE_OPERATION_APPEND_FREE_CLUSTER;

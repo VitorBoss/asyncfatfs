@@ -381,6 +381,71 @@ static void checkCollectionIdlePoll(void)
     memset(afatfs.openFiles, 0, sizeof(afatfs.openFiles));
 }
 
+#ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
+/* Independent selection oracle: retain the pre-optimization repeated scan. */
+static uint32_t legacyWriteRunLength(int cacheIndex)
+{
+    const afatfsCacheBlockDescriptor_t *first = &afatfs.cacheDescriptor[cacheIndex];
+    uint32_t count = 1;
+    uint32_t timestamp = first->writeTimestamp;
+    while (count < AFATFS_NUM_CACHE_SECTORS && count <= UINT32_MAX - first->sectorIndex) {
+        int selected = -1;
+        for (int index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
+            const afatfsCacheBlockDescriptor_t *candidate = &afatfs.cacheDescriptor[index];
+            if (candidate->state == AFATFS_CACHE_STATE_DIRTY && !candidate->locked &&
+                candidate->writeTimestamp > timestamp &&
+                (selected < 0 || candidate->writeTimestamp < afatfs.cacheDescriptor[selected].writeTimestamp)) {
+                selected = index;
+            }
+        }
+        if (selected < 0 || afatfs.cacheDescriptor[selected].sectorIndex != first->sectorIndex + count) {
+            break;
+        }
+        timestamp = afatfs.cacheDescriptor[selected].writeTimestamp;
+        count++;
+    }
+    return MAX(count, first->consecutiveEraseBlockCount);
+}
+
+static void checkWriteRunOrdering(void)
+{
+    resetCacheFixture();
+    unsigned initialReads = reads;
+    unsigned initialWrites = submittedWrites;
+    uint32_t randomState = 37;
+    uint8_t original[sizeof(afatfs.cacheDescriptor)];
+    for (unsigned trial = 0; trial < 4096; trial++) {
+        for (unsigned index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
+            afatfsCacheBlockDescriptor_t *entry = &afatfs.cacheDescriptor[index];
+            randomState = randomState * 1664525U + 1013904223U;
+            /* Include full runs, reversed order, ties, gaps, locks and LBA/time limits. */
+            entry->sectorIndex = (trial & 1 ? UINT32_MAX - 7 : 100) + index;
+            entry->writeTimestamp = trial & 2 ? UINT32_MAX - index : index;
+            entry->consecutiveEraseBlockCount = (trial >> 4) % 16;
+            entry->state = AFATFS_CACHE_STATE_DIRTY;
+            entry->locked = false;
+            if (trial & 4) {
+                entry->writeTimestamp = (randomState >> 8) % 5;
+            }
+            if (trial & 8) {
+                entry->sectorIndex += (randomState >> 16) % 3;
+                entry->locked = (randomState & 1) != 0;
+                if (randomState & 2) {
+                    entry->state = AFATFS_CACHE_STATE_IN_SYNC;
+                }
+            }
+        }
+        memcpy(original, afatfs.cacheDescriptor, sizeof(original));
+        for (int index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
+            assert(afatfs_cachedWriteRunLength(index) == legacyWriteRunLength(index));
+        }
+        assert(!memcmp(original, afatfs.cacheDescriptor, sizeof(original)));
+    }
+    assert(reads == initialReads && submittedWrites == initialWrites && !io.pending);
+    resetCacheFixture();
+}
+#endif
+
 int main(void)
 {
     exerciseFat(true, 1);
@@ -467,6 +532,9 @@ int main(void)
     checkCollectedPair(6, 7);
     checkCollectPageRange();
     checkCollectionIdlePoll();
+#ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
+    checkWriteRunOrdering();
+#endif
     resetCacheFixture();
     unmount();
     puts(

@@ -18,9 +18,13 @@
 
 #include "asyncfatfs_config.h"
 
+#ifdef AFATFS_ENABLE_JOURNAL
+#define AFATFS_HAS_FAT_JOURNAL
+#endif
+
 #if !ASYNCFS_ENABLE_FATFS_API && !defined(ASYNCFS_ENABLE_LFN) && !defined(ASYNCFS_ENABLE_EXFAT) &&                     \
     !defined(AFATFS_USE_FREEFILE) && !defined(AFATFS_USE_INTROSPECTIVE_LOGGING) &&                                     \
-    !defined(AFATFS_ENABLE_FAT_JOURNAL) && !defined(AFATFS_ENABLE_JOURNAL) &&                                          \
+    !defined(AFATFS_HAS_FAT_JOURNAL) && !defined(AFATFS_HAS_JOURNAL_ENGINE) &&                                    \
     !defined(AFATFS_DISABLE_ALLOCATION_PIPELINE)
 // FAT32 cluster numbers use 28 bits. The hint's high bit tracks one owned,
 // unlinked look-ahead EOC; no on-disk field or additional runtime storage is used.
@@ -38,12 +42,10 @@
 #define AFATFS_FAT_MIRROR_STATE(parameter)
 #endif
 
-#if defined(ASYNCFS_ENABLE_LFN) && !defined(AFATFS_DISABLE_FAT_JOURNAL)
-#define AFATFS_ENABLE_FAT_JOURNAL
-#endif
-
-#if defined(ASYNCFS_ENABLE_EXFAT) || defined(AFATFS_ENABLE_FAT_JOURNAL)
-#define AFATFS_ENABLE_JOURNAL
+// exFAT also uses this shared workspace for mount validation/dirty markers.
+// Its presence does not enable logging: only AFATFS_ENABLE_JOURNAL does that.
+#if defined(ASYNCFS_ENABLE_EXFAT) || defined(AFATFS_HAS_FAT_JOURNAL)
+#define AFATFS_HAS_JOURNAL_ENGINE
 #endif
 
 #ifdef ASYNCFS_ENABLE_LBA64
@@ -83,17 +85,80 @@
 #define ONLY_EXPOSE_FOR_TESTING static
 #endif
 
-// FAT filesystems are allowed to differ from these parameters, but we choose not to support those weird filesystems:
-#define AFATFS_SECTOR_SIZE 512
+// Native FAT metadata keeps two copies; the supported sector width is shared
+// with the journal in fat_standard.h.
 #define AFATFS_NUM_FATS 2
+
+// Scheduling budgets bound CPU work per poll without changing the async phases.
+#define AFATFS_EXFAT_CLUSTER_SCAN_POLL_BUDGET 256
+#define AFATFS_BATCH_RECOVERY_POLL_BUDGET 32
+#define AFATFS_API_DIRECTORY_POLL_BUDGET 16
+#define AFATFS_API_FREE_SCAN_POLL_BUDGET 128
+#define AFATFS_API_LINE_READ_POLL_BUDGET 64
+#define AFATFS_API_EXPAND_SCAN_POLL_BUDGET 128
+#define AFATFS_LFN_CREATE_POLL_BUDGET 32
+
+// Ages count logical cache accesses, not elapsed time. Keep the independent
+// directory-deferral and idle-reservation policies at their existing thresholds.
+#define AFATFS_DIRECTORY_DEFER_MAX_CACHE_AGE 64
+#define AFATFS_RESERVATION_IDLE_CACHE_AGE 64
+// Saturation of the existing six-bit collectIdle field seals the collection.
+// This is a poll count, not a cache age; the field width remains unchanged.
+#define AFATFS_COLLECTION_IDLE_POLL_LIMIT 63
+
+// Additional undo records cover non-allocation metadata (for example directory
+// pages); this margin is journal capacity on disk, not a new RAM allocation.
+#define AFATFS_JOURNAL_EXTRA_RECORD_CAPACITY 64
+
+// Supported filename encoding: printable ASCII excludes DEL. The ASCII lookup
+// table includes all 128 code points, including control characters.
+#define AFATFS_ASCII_FIRST_PRINTABLE 32
+#define AFATFS_ASCII_DELETE 127
+#define AFATFS_ASCII_CODEPOINT_COUNT 128
+// Disk-name bounds are shared with the FAT conversion helpers in fat_standard.h.
+// Six decimal digits after the tilde must fit inside the eight-byte alias base.
+#define AFATFS_LFN_MAX_ALIAS_NUMBER 999999
+// exFAT needs a primary entry, stream entry and at least one 15-unit name entry.
+#define AFATFS_EXFAT_NAME_UNITS_PER_ENTRY 15
+#define AFATFS_EXFAT_MIN_FILE_ENTRIES 3
+
+// The FAT BPB stores a power-of-two sector count in one byte; 128 is the
+// largest supported value. Formatting also rejects volumes below 128 sectors.
+#define AFATFS_FAT_MAX_SECTORS_PER_CLUSTER 128
+#define AFATFS_FORMAT_MIN_VOLUME_SECTORS 128
+// The FAT16 formatter reserves 512 fixed root-directory entries.
+#define AFATFS_FORMAT_FAT16_ROOT_ENTRIES 512
+// The MBR slot count is shared with the public partition options.
+// GPT entries have a minimum 128-byte prefix;
+// our formatter emits 128 entries spanning 32 sectors at 512 bytes per sector.
+#define AFATFS_GPT_MIN_ENTRY_SIZE 128
+#define AFATFS_GPT_MIN_HEADER_SIZE 92
+// With our supported GPT layout, the backup header cannot precede LBA 67.
+#define AFATFS_GPT_MIN_BACKUP_HEADER_SECTOR 67
+#define AFATFS_FORMAT_GPT_ENTRY_COUNT 128
+#define AFATFS_FORMAT_GPT_ARRAY_SECTORS 32
+// exFAT boot regions contain twelve sectors; extended boot sectors end at
+// index eight. Only 512-byte sectors and cluster shifts through 16 are supported.
+#define AFATFS_EXFAT_BOOT_REGION_SECTORS 12
+// Main and backup boot regions occupy the first 24 volume sectors.
+#define AFATFS_EXFAT_BOOT_RESERVED_SECTORS 24
+#define AFATFS_EXFAT_BOOT_CHECKSUM_SECTOR 11
+// The upcase input limit is the size of one uncompressed UTF-16 table
+// (two bytes per code-unit value). The ASCII formatter emits a compressed
+// 262-byte table with the remaining range represented by skip markers.
+#define AFATFS_EXFAT_UPCASE_MAX_BYTES 131072
+#define AFATFS_FORMAT_EXFAT_UPCASE_BYTES 262
+#define AFATFS_EXFAT_EXTENDED_BOOT_LAST_SECTOR 8
+#define AFATFS_EXFAT_SECTOR_SIZE_SHIFT 9
+#define AFATFS_EXFAT_MAX_CLUSTER_SHIFT 16
 
 #define AFATFS_DEFAULT_FILE_DATE FAT_MAKE_DATE(BUILD_YEAR, BUILD_MONTH, BUILD_DAY)
 #define AFATFS_DEFAULT_FILE_TIME FAT_MAKE_TIME(BUILD_HOUR, BUILD_MIN, BUILD_SEC)
 
-#define AFATFS_FILES_PER_DIRECTORY_SECTOR (AFATFS_SECTOR_SIZE / sizeof(fatDirectoryEntry_t))
+#define AFATFS_FILES_PER_DIRECTORY_SECTOR (FAT_SUPPORTED_SECTOR_SIZE / sizeof(fatDirectoryEntry_t))
 
-#define AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR (AFATFS_SECTOR_SIZE / sizeof(uint32_t))
-#define AFATFS_FAT16_FAT_ENTRIES_PER_SECTOR (AFATFS_SECTOR_SIZE / sizeof(uint16_t))
+#define AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR (FAT_SUPPORTED_SECTOR_SIZE / sizeof(uint32_t))
+#define AFATFS_FAT16_FAT_ENTRIES_PER_SECTOR (FAT_SUPPORTED_SECTOR_SIZE / sizeof(uint16_t))
 
 // We will read from the file
 #define AFATFS_FILE_MODE_READ 1
@@ -122,6 +187,17 @@
 #define AFATFS_CACHE_RETAIN 16
 #define AFATFS_CACHE_METADATA 32
 
+// Keep the timestamp-sort index array on the stack bounded to eight bytes.
+// Larger caches retain the scan-based write-run search. This implementation
+// limit is independent of the configured cache capacity.
+#define AFATFS_SORTED_WRITE_RUN_MAX_CACHE_SECTORS 8
+
+// The broad pending-writer scan is the measured fast path for caches of at
+// least eight sectors (and for multiblock-read profiles regardless of size).
+// Smaller single-block caches retain the existing per-writer eligibility scan.
+// This is a CPU-profile threshold, independent of the write-run stack limit.
+#define AFATFS_PENDING_ALLOCATION_FAST_SCAN_MIN_CACHE_SECTORS 8
+
 // Allocate the cache in DMA-safe memory outside the struct
 #if !defined(ENABLE_AFATFS_DMA_CACHE)
 #define ENABLE_AFATFS_DMA_CACHE 0
@@ -136,7 +212,7 @@ typedef uint64_t LBA_t;
 typedef uint32_t LBA_t;
 #endif
 
-#ifdef AFATFS_ENABLE_JOURNAL
+#ifdef AFATFS_HAS_JOURNAL_ENGINE
 #include "asyncfatfs_journal.h"
 #endif
 
@@ -232,7 +308,7 @@ typedef struct afatfsCacheBlockDescriptor_t {
 
     // This is the last time the sector was accessed
     uint32_t accessTimestamp;
-#ifdef AFATFS_ENABLE_JOURNAL
+#ifdef AFATFS_HAS_JOURNAL_ENGINE
     uint32_t journalEpoch;
 #endif
 
@@ -610,6 +686,9 @@ typedef struct afatfsFile_t {
 #endif
     bool exfatNoFatChain : 1;
     bool dataDirty : 1;
+    // Exact allocation owned by this handle, not an estimate from an existing
+    // FAT-linked stream. Stored in a spare bit of the existing runtime flags.
+    bool exfatAllocationExact : 1;
 #elif defined(ASYNCFS_ENABLE_LFN)
     bool modified : 1;
     bool lfnAscii : 1;
@@ -637,7 +716,7 @@ typedef enum {
 #ifdef AFATFS_PIPELINE_ALLOCATION
     AFATFS_INITIALIZATION_BATCH_RECOVERY,
 #endif
-#ifdef AFATFS_ENABLE_FAT_JOURNAL
+#ifdef AFATFS_HAS_FAT_JOURNAL
     AFATFS_INITIALIZATION_FAT_JOURNAL,
 #endif
 
@@ -710,9 +789,9 @@ typedef struct afatfs_t {
 #if ENABLE_AFATFS_DMA_CACHE
     uint8_t *cache;
 #else
-    uint8_t cache[AFATFS_SECTOR_SIZE * AFATFS_NUM_CACHE_SECTORS];
+    uint8_t cache[FAT_SUPPORTED_SECTOR_SIZE * AFATFS_NUM_CACHE_SECTORS];
 #endif
-#ifdef AFATFS_ENABLE_JOURNAL
+#ifdef AFATFS_HAS_JOURNAL_ENGINE
     afatfsJournal_t journal;
 #endif
     afatfsFile_t openFiles[AFATFS_MAX_OPEN_FILES];
@@ -771,7 +850,7 @@ typedef struct afatfs_t {
     uint32_t bitmapCursorCluster;
     uint32_t bitmapCursorIndex;
     union {
-        uint16_t upcaseAscii[128];
+        uint16_t upcaseAscii[AFATFS_ASCII_CODEPOINT_COUNT];
         afatfsGpt_t gpt;
     };
 #endif
@@ -799,7 +878,7 @@ typedef struct afatfs_t {
 } afatfs_t;
 
 #if ENABLE_AFATFS_DMA_CACHE
-static AFATFS_ALIGNED uint8_t afatfs_cache[AFATFS_SECTOR_SIZE * AFATFS_NUM_CACHE_SECTORS];
+static AFATFS_ALIGNED uint8_t afatfs_cache[FAT_SUPPORTED_SECTOR_SIZE * AFATFS_NUM_CACHE_SECTORS];
 #endif
 static afatfs_t afatfs;
 static uint32_t afatfs_mediaGeneration; // Survives mount-state resets; no per-handle fields.
@@ -939,14 +1018,14 @@ static AFATFS_INLINE void afatfs_exfatAdjustFileInfo(afatfsFilePtr_t file, afatf
 #define afatfs_exfatAdjustFileInfo(file, info) ((void)0)
 #endif
 
-#if defined(ASYNCFS_ENABLE_EXFAT) || defined(AFATFS_ENABLE_FAT_JOURNAL)
+#if defined(ASYNCFS_ENABLE_EXFAT) || defined(AFATFS_HAS_FAT_JOURNAL)
 static uint32_t afatfs_crc32Update(uint32_t crc, const uint8_t *bytes, unsigned length);
 static AFATFS_INLINE void afatfs_journalResetCacheEpoch(afatfsCacheBlockDescriptor_t *descriptor);
 #else
 #define afatfs_journalResetCacheEpoch(descriptor) ((void)0)
 #endif
 
-#ifdef AFATFS_ENABLE_JOURNAL
+#ifdef AFATFS_HAS_JOURNAL_ENGINE
 static afatfsOperationStatus_e afatfs_journalBeforeWrite(int index);
 static void afatfs_journalPoll(void);
 static bool afatfs_journalCommitted(void);
@@ -973,7 +1052,7 @@ static AFATFS_INLINE bool afatfs_journalShutdown(void);
 #define afatfs_journalShutdown() true
 #endif
 
-#ifdef AFATFS_ENABLE_FAT_JOURNAL
+#ifdef AFATFS_HAS_FAT_JOURNAL
 static afatfsOperationStatus_e afatfs_fatJournalMount(void);
 static bool afatfs_fatJournalShutdown(void);
 static AFATFS_INLINE bool afatfs_fatJournalAllowsSector(LBA_t physicalSectorIndex, uint8_t sectorFlags);
@@ -1161,7 +1240,7 @@ static uint32_t afatfs_fatEntriesPerSector()
 ONLY_EXPOSE_FOR_TESTING
 LBA_t afatfs_clusterSize()
 {
-    return afatfs.sectorsPerCluster * AFATFS_SECTOR_SIZE;
+    return afatfs.sectorsPerCluster * FAT_SUPPORTED_SECTOR_SIZE;
 }
 
 /**
@@ -1186,7 +1265,7 @@ static LBA_t afatfs_byteIndexInCluster(LBA_t byteOffset)
  */
 static LBA_t afatfs_sectorIndexInCluster(LBA_t byteOffset)
 {
-    return afatfs_byteIndexInCluster(byteOffset) / AFATFS_SECTOR_SIZE;
+    return afatfs_byteIndexInCluster(byteOffset) / FAT_SUPPORTED_SECTOR_SIZE;
 }
 
 // Get the buffer memory for the cache entry of the given index.
@@ -1197,7 +1276,7 @@ static LBA_t afatfs_sectorIndexInCluster(LBA_t byteOffset)
  */
 static uint8_t *afatfs_cacheSectorGetMemory(int cacheEntryIndex)
 {
-    return afatfs.cache + cacheEntryIndex * AFATFS_SECTOR_SIZE;
+    return afatfs.cache + cacheEntryIndex * FAT_SUPPORTED_SECTOR_SIZE;
 }
 
 /**
@@ -1214,8 +1293,8 @@ static int afatfs_getCacheDescriptorIndexForBuffer(uint8_t *memory)
     // multiblock reads also avoid signed pointer-difference rounding code.
     size_t byteOffset = (size_t)(memory - afatfs.cache);
 
-    if (afatfs_assert(byteOffset < (size_t)AFATFS_NUM_CACHE_SECTORS * AFATFS_SECTOR_SIZE)) {
-        return (int)(byteOffset / AFATFS_SECTOR_SIZE);
+    if (afatfs_assert(byteOffset < (size_t)AFATFS_NUM_CACHE_SECTORS * FAT_SUPPORTED_SECTOR_SIZE)) {
+        return (int)(byteOffset / FAT_SUPPORTED_SECTOR_SIZE);
     } else {
         return -1;
     }
@@ -1349,19 +1428,49 @@ static void afatfs_sdcardWriteComplete(
     }
 }
 
-/**
- * @brief Submit one dirty cache page while preserving backend ownership until completion.
- *
- * @details Attempt to flush the dirty cache entry with the given index to the SDcard.
- * @param cacheIndex Index of the cache page being inspected or modified.
- */
-static void afatfs_cacheFlushSector(int cacheIndex)
-{
-    afatfsCacheBlockDescriptor_t *cacheDescriptor = &afatfs.cacheDescriptor[cacheIndex];
-
 #ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
-    // Discover a consecutive run in the existing write order. Never pre-erase
-    // an uncached metadata sector whose undo image may not yet be durable.
+/**
+ * @brief Describe the same timestamp-ordered write run without repeated eligibility scans.
+ * @param cacheIndex Index of the first page selected for submission.
+ * @return Cached consecutive run length, extended by the existing erase hint when larger.
+ */
+static uint32_t afatfs_cachedWriteRunLength(int cacheIndex)
+{
+    const afatfsCacheBlockDescriptor_t *cacheDescriptor = &afatfs.cacheDescriptor[cacheIndex];
+#if AFATFS_NUM_CACHE_SECTORS <= AFATFS_SORTED_WRITE_RUN_MAX_CACHE_SECTORS
+    uint8_t ordered[AFATFS_NUM_CACHE_SECTORS];
+    uint8_t readyCount = 0;
+    uint32_t blockCount = 1;
+    uint32_t previousTime = cacheDescriptor->writeTimestamp;
+    for (int index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
+        const afatfsCacheBlockDescriptor_t *candidate = &afatfs.cacheDescriptor[index];
+        if (candidate->state != AFATFS_CACHE_STATE_DIRTY || candidate->locked ||
+            candidate->writeTimestamp <= previousTime) {
+            continue;
+        }
+        uint8_t position = readyCount;
+        while (position > 0 &&
+            afatfs.cacheDescriptor[ordered[position - 1]].writeTimestamp > candidate->writeTimestamp) {
+            ordered[position] = ordered[position - 1];
+            position--;
+        }
+        ordered[position] = (uint8_t)index;
+        readyCount++;
+    }
+    for (uint8_t position = 0; position < readyCount && blockCount < AFATFS_NUM_CACHE_SECTORS &&
+             blockCount <= UINT32_MAX - cacheDescriptor->sectorIndex; position++) {
+        const afatfsCacheBlockDescriptor_t *candidate = &afatfs.cacheDescriptor[ordered[position]];
+        // The legacy traversal skips every remaining entry with the selected timestamp.
+        if (candidate->writeTimestamp <= previousTime) {
+            continue;
+        }
+        if (candidate->sectorIndex != cacheDescriptor->sectorIndex + blockCount) {
+            break;
+        }
+        previousTime = candidate->writeTimestamp;
+        blockCount++;
+    }
+#else
     uint32_t blockCount = 1;
     uint32_t previousTime = cacheDescriptor->writeTimestamp;
     while (blockCount < AFATFS_NUM_CACHE_SECTORS && blockCount <= UINT32_MAX - cacheDescriptor->sectorIndex) {
@@ -1381,7 +1490,23 @@ static void afatfs_cacheFlushSector(int cacheIndex)
         previousTime = afatfs.cacheDescriptor[nextIndex].writeTimestamp;
         blockCount++;
     }
-    blockCount = MAX(blockCount, cacheDescriptor->consecutiveEraseBlockCount);
+#endif
+    return MAX(blockCount, cacheDescriptor->consecutiveEraseBlockCount);
+}
+#endif
+
+/**
+ * @brief Submit one dirty cache page while preserving backend ownership until completion.
+ *
+ * @details Attempt to flush the dirty cache entry with the given index to the SDcard.
+ * @param cacheIndex Index of the cache page being inspected or modified.
+ */
+static void afatfs_cacheFlushSector(int cacheIndex)
+{
+    afatfsCacheBlockDescriptor_t *cacheDescriptor = &afatfs.cacheDescriptor[cacheIndex];
+
+#ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
+    uint32_t blockCount = afatfs_cachedWriteRunLength(cacheIndex);
     if (blockCount >= AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT) {
         sdcardOperationStatus_e status = sdcard_beginWriteBlocks(cacheDescriptor->sectorIndex, blockCount);
         if (status != SDCARD_OPERATION_SUCCESS) {
@@ -1435,6 +1560,25 @@ static afatfsCacheBlockDescriptor_t *afatfs_findCacheSector(uint32_t sectorIndex
 
     return NULL;
 }
+
+#ifdef ASYNCFS_ENABLE_EXFAT
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static bool afatfs_exfatHasReleasedWriterData(void)
+{
+    // Keep this bounded scan out of the inlined allocator's stack frame.
+    for (unsigned index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
+        const afatfsCacheBlockDescriptor_t *entry = &afatfs.cacheDescriptor[index];
+        if (entry->state == AFATFS_CACHE_STATE_DIRTY && !entry->locked && entry->discardable) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 /**
  * @brief Find a cached sector or select an eligible replacement without evicting owned pages.
@@ -1517,6 +1661,16 @@ static AFATFS_INLINE int afatfs_allocateCacheSector(LBA_t sectorIndex, uint8_t *
         allocateIndex = -1;
     }
 
+#ifdef ASYNCFS_ENABLE_EXFAT
+    if (allocateIndex >= 0 && emptyIndex < 0 &&
+        afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT &&
+        !afatfs.cacheDescriptor[allocateIndex].discardable && afatfs_exfatHasReleasedWriterData()) {
+        // Keep allocation metadata (bitmap, FAT or directory) while released
+        // writer data can make room after its ACK. This is a soft preference:
+        // without flushable data, allow eviction so small caches make progress.
+        return -1;
+    }
+#endif
 #ifdef AFATFS_PIPELINE_ALLOCATION
     if (allocateIndex >= 0 && emptyIndex < 0 && afatfs.batchDirtyMarked &&
         afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && afatfs.sectorsPerCluster == 1 &&
@@ -1561,7 +1715,8 @@ static bool afatfs_deferDirectoryPage(const afatfsCacheBlockDescriptor_t *entry)
 {
     // Bound the opportunistic delay even if the application stops writing.
     // Explicit flushes and durability barriers do not use this policy.
-    if (afatfs.sectorsPerCluster != 1 || afatfs.cacheTimer - entry->accessTimestamp >= 64) {
+    if (afatfs.sectorsPerCluster != 1 ||
+        afatfs.cacheTimer - entry->accessTimestamp >= AFATFS_DIRECTORY_DEFER_MAX_CACHE_AGE) {
         return false;
     }
     for (unsigned index = 0; index < AFATFS_MAX_OPEN_FILES; index++) {
@@ -1782,9 +1937,6 @@ static LBA_t afatfs_fileClusterToPhysical(LBA_t clusterNumber, LBA_t sectorIndex
 static uint16_t afatfs_readLimit(LBA_t physicalSector)
 {
     afatfsFile_t *reader = NULL;
-    if (afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_FAT32 || afatfs.sectorsPerCluster != 1) {
-        return 1;
-    }
     for (unsigned index = 0; index < AFATFS_MAX_OPEN_FILES; index++) {
         afatfsFile_t *file = &afatfs.openFiles[index];
         if (file->type == AFATFS_FILE_TYPE_NORMAL && (file->mode & AFATFS_FILE_MODE_READ)) {
@@ -1796,11 +1948,22 @@ static uint16_t afatfs_readLimit(LBA_t physicalSector)
     }
     if (!reader || reader->cursorOffset >= reader->logicalSize || reader->cursorCluster < 2 ||
         reader->cursorCluster >= afatfs.numClusters + 2 ||
-        physicalSector != afatfs.clusterStartSector + reader->cursorCluster - 2) {
+        physicalSector != afatfs_fileClusterToPhysical(
+                              reader->cursorCluster, afatfs_sectorIndexInCluster(reader->cursorOffset))) {
         return 1;
     }
+    // Every sector remaining in the current cluster is physically contiguous,
+    // including exFAT FAT chains and NoFatChain files. Never cross its boundary
+    // without the cached FAT32 link validation used by the one-sector case.
+    if (afatfs.sectorsPerCluster != 1 || afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_FAT32) {
+        return (uint16_t)MIN(afatfs.sectorsPerCluster - afatfs_sectorIndexInCluster(reader->cursorOffset),
+            MIN(UINT16_MAX,
+                (reader->logicalSize - 1) / FAT_SUPPORTED_SECTOR_SIZE -
+                        reader->cursorOffset / FAT_SUPPORTED_SECTOR_SIZE +
+                    1));
+    }
     return (uint16_t)MIN(AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR,
-        (reader->logicalSize - 1) / AFATFS_SECTOR_SIZE - reader->cursorOffset / AFATFS_SECTOR_SIZE + 1);
+        (reader->logicalSize - 1) / FAT_SUPPORTED_SECTOR_SIZE - reader->cursorOffset / FAT_SUPPORTED_SECTOR_SIZE + 1);
 }
 
 /**
@@ -1811,6 +1974,9 @@ static uint16_t afatfs_readLimit(LBA_t physicalSector)
  */
 static uint16_t afatfs_readExtent(LBA_t physicalSector, uint16_t remaining)
 {
+    if (afatfs.sectorsPerCluster != 1 || afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_FAT32) {
+        return remaining; // readLimit already bounded this run to a single allocated cluster.
+    }
     uint32_t cluster = physicalSector - afatfs.clusterStartSector + 2;
     if (afatfs.numClusters + 2 - cluster < remaining) {
         remaining = (uint16_t)(afatfs.numClusters + 2 - cluster);
@@ -1821,7 +1987,7 @@ static uint16_t afatfs_readExtent(LBA_t physicalSector, uint16_t remaining)
             (entry->state != AFATFS_CACHE_STATE_IN_SYNC && entry->state != AFATFS_CACHE_STATE_DIRTY)) {
             continue;
         }
-        const uint32_t *table = (const uint32_t *)(afatfs.cache + index * AFATFS_SECTOR_SIZE);
+        const uint32_t *table = (const uint32_t *)(afatfs.cache + index * FAT_SUPPORTED_SECTOR_SIZE);
         uint16_t first = (uint16_t)(cluster % AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR);
         if (AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR - first < remaining) {
             remaining = (uint16_t)(AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR - first);
@@ -1847,7 +2013,8 @@ __attribute__((always_inline)) inline
 static LBA_t afatfs_fileGetCursorPhysicalSector(afatfsFilePtr_t file)
 {
     if (file->type == AFATFS_FILE_TYPE_FAT16_ROOT_DIRECTORY) {
-        return afatfs.fatStartSector + AFATFS_NUM_FATS * afatfs.fatSectors + file->cursorOffset / AFATFS_SECTOR_SIZE;
+        return afatfs.fatStartSector + AFATFS_NUM_FATS * afatfs.fatSectors +
+            file->cursorOffset / FAT_SUPPORTED_SECTOR_SIZE;
     } else {
 #if defined(AFATFS_PIPELINE_ALLOCATION) && !defined(AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT)
         if (afatfs.sectorsPerCluster == 1) {
@@ -1873,7 +2040,7 @@ static void afatfs_fileGetCursorClusterAndSector(afatfsFilePtr_t file, LBA_t *cl
     *cluster = file->cursorCluster;
 
     if (file->type == AFATFS_FILE_TYPE_FAT16_ROOT_DIRECTORY) {
-        *sector = file->cursorOffset / AFATFS_SECTOR_SIZE;
+        *sector = file->cursorOffset / FAT_SUPPORTED_SECTOR_SIZE;
     } else {
         *sector = afatfs_sectorIndexInCluster(file->cursorOffset);
     }
@@ -2057,13 +2224,13 @@ static afatfsOperationStatus_e afatfs_cacheSector(
         // that image without I/O. The allocator may have reused the mirror's
         // own slot: cacheSectorInit changes its descriptor, never its bytes.
         if (*buffer != afatfs_cacheSectorGetMemory(cacheSectorIndex)) {
-            memcpy(afatfs_cacheSectorGetMemory(cacheSectorIndex), *buffer, AFATFS_SECTOR_SIZE);
+            memcpy(afatfs_cacheSectorGetMemory(cacheSectorIndex), *buffer, FAT_SUPPORTED_SECTOR_SIZE);
         }
         afatfs.cacheDescriptor[cacheSectorIndex].state = AFATFS_CACHE_STATE_IN_SYNC;
     }
 #endif
 
-#ifdef AFATFS_ENABLE_JOURNAL
+#ifdef AFATFS_HAS_JOURNAL_ENGINE
     if ((sectorFlags & (AFATFS_CACHE_METADATA | AFATFS_CACHE_WRITE)) == (AFATFS_CACHE_METADATA | AFATFS_CACHE_WRITE) &&
         afatfs.journal.ready) {
         afatfsCacheBlockDescriptor_t *descriptor = &afatfs.cacheDescriptor[cacheSectorIndex];
@@ -2176,14 +2343,14 @@ static afatfsOperationStatus_e afatfs_cacheSector(
 static bool afatfs_parseMBR(const uint8_t *sector)
 {
     // Check MBR signature
-    if (sector[AFATFS_SECTOR_SIZE - 2] != FAT_VOLUME_ID_SIGNATURE_1 ||
-        sector[AFATFS_SECTOR_SIZE - 1] != FAT_VOLUME_ID_SIGNATURE_2) {
+    if (sector[FAT_SUPPORTED_SECTOR_SIZE - 2] != FAT_VOLUME_ID_SIGNATURE_1 ||
+        sector[FAT_SUPPORTED_SECTOR_SIZE - 1] != FAT_VOLUME_ID_SIGNATURE_2) {
         return false;
     }
 
     mbrPartitionEntry_t *partition = (mbrPartitionEntry_t *)(sector + 446);
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < MBR_PRIMARY_PARTITION_COUNT; i++) {
         // Preserve the existing protective/legacy entry selection order.
         if (afatfs_exfatProtectivePartition(partition[i].type)) {
             return afatfs_exfatSelectGPT(&partition[i]);
@@ -2216,7 +2383,7 @@ static bool afatfs_parseVolumeID(const uint8_t *sector)
     afatfs.fileSystemType = FAT_FILESYSTEM_TYPE_INVALID;
 
     if (!afatfs_exfatVolumeSelected()) {
-        if (volume->fat.bytesPerSector != AFATFS_SECTOR_SIZE || volume->fat.numFATs != AFATFS_NUM_FATS ||
+        if (volume->fat.bytesPerSector != FAT_SUPPORTED_SECTOR_SIZE || volume->fat.numFATs != AFATFS_NUM_FATS ||
             sector[510] != FAT_VOLUME_ID_SIGNATURE_1 || sector[511] != FAT_VOLUME_ID_SIGNATURE_2) {
             return false;
         }
@@ -2224,11 +2391,12 @@ static bool afatfs_parseVolumeID(const uint8_t *sector)
         afatfs.fatStartSector = afatfs.partitionStartSector + volume->fat.reservedSectorCount;
 
         afatfs.sectorsPerCluster = volume->fat.sectorsPerCluster;
-        if (afatfs.sectorsPerCluster < 1 || afatfs.sectorsPerCluster > 128 || !isPowerOfTwo(afatfs.sectorsPerCluster)) {
+        if (afatfs.sectorsPerCluster < 1 || afatfs.sectorsPerCluster > AFATFS_FAT_MAX_SECTORS_PER_CLUSTER ||
+            !isPowerOfTwo(afatfs.sectorsPerCluster)) {
             return false;
         }
 
-        afatfs.byteInClusterMask = AFATFS_SECTOR_SIZE * afatfs.sectorsPerCluster - 1;
+        afatfs.byteInClusterMask = FAT_SUPPORTED_SECTOR_SIZE * afatfs.sectorsPerCluster - 1;
 
         afatfs.fatSectors =
             volume->fat.FATSize16 != 0 ? volume->fat.FATSize16 : volume->fat.fatDescriptor.fat32.FATSize32;
@@ -2281,12 +2449,12 @@ static bool afatfs_parseVolumeID(const uint8_t *sector)
 static void afatfs_getFATPositionForCluster(LBA_t cluster, LBA_t *fatSectorIndex, LBA_t *fatSectorEntryIndex)
 {
     if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT16) {
-        uint32_t entriesPerFATSector = AFATFS_SECTOR_SIZE / sizeof(uint16_t);
+        uint32_t entriesPerFATSector = FAT_SUPPORTED_SECTOR_SIZE / sizeof(uint16_t);
 
         *fatSectorIndex = cluster / entriesPerFATSector;
         *fatSectorEntryIndex = cluster & (entriesPerFATSector - 1);
     } else {
-        uint32_t entriesPerFATSector = AFATFS_SECTOR_SIZE / sizeof(uint32_t);
+        uint32_t entriesPerFATSector = FAT_SUPPORTED_SECTOR_SIZE / sizeof(uint32_t);
 
         *fatSectorIndex = cluster / entriesPerFATSector;
         *fatSectorEntryIndex = cluster & (entriesPerFATSector - 1);
@@ -2445,7 +2613,7 @@ static afatfsOperationStatus_e afatfs_FATWriteSector(
  */
 static afatfsOperationStatus_e afatfs_FATSetNextCluster(LBA_t startCluster, LBA_t nextCluster)
 {
-#ifdef AFATFS_ENABLE_FAT_JOURNAL
+#ifdef AFATFS_HAS_FAT_JOURNAL
     if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && afatfs.journal.ready &&
         startCluster >= afatfs.journal.firstCluster &&
         startCluster - afatfs.journal.firstCluster < afatfs.journal.sectors / afatfs.sectorsPerCluster) {
@@ -2490,10 +2658,10 @@ static afatfsOperationStatus_e afatfs_FATSetNextCluster(LBA_t startCluster, LBA_
                 memcpy(mirror + fatSectorEntryIndex * sizeof(uint32_t),
                     &sector.fat32[fatSectorEntryIndex], sizeof(uint32_t));
             } else {
-                memcpy(mirror, sector.bytes, AFATFS_SECTOR_SIZE);
+                memcpy(mirror, sector.bytes, FAT_SUPPORTED_SECTOR_SIZE);
             }
 #else
-            memcpy(mirror, sector.bytes, AFATFS_SECTOR_SIZE);
+            memcpy(mirror, sector.bytes, FAT_SUPPORTED_SECTOR_SIZE);
 #endif
         }
     }
@@ -2518,9 +2686,15 @@ static void afatfs_fileUpdateFilesize(afatfsFile_t *file)
 static void afatfs_fileUnlockCacheSector(afatfsFilePtr_t file)
 {
     if (file->writeLockedCacheIndex != -1) {
-        if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && afatfs.sectorsPerCluster == 1 &&
-            file->type == AFATFS_FILE_TYPE_NORMAL) {
-            // Applies equally to fwrite, fputc, append and update handles.
+        if (file->type == AFATFS_FILE_TYPE_NORMAL &&
+            ((afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && afatfs.sectorsPerCluster == 1)
+#ifdef ASYNCFS_ENABLE_EXFAT
+                || (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT &&
+                    !(file->mode & AFATFS_FILE_MODE_READ))
+#endif
+                )) {
+            // exFAT write-only streams will not reread released payload. Leave
+            // update handles' read locality unchanged; FAT32 keeps its policy.
             // Dirty/in-flight pages remain ineligible for cache replacement.
             afatfs.cacheDescriptor[file->writeLockedCacheIndex].discardable = true;
         }
@@ -2649,7 +2823,8 @@ static void afatfs_releaseIdleReservation(void)
     // sectors without touching its FAT page. Do not discard its look-ahead.
     for (unsigned index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
         const afatfsCacheBlockDescriptor_t *entry = &afatfs.cacheDescriptor[index];
-        if (entry->state != AFATFS_CACHE_STATE_EMPTY && afatfs.cacheTimer - entry->accessTimestamp < 64) {
+        if (entry->state != AFATFS_CACHE_STATE_EMPTY &&
+            afatfs.cacheTimer - entry->accessTimestamp < AFATFS_RESERVATION_IDLE_CACHE_AGE) {
             return;
         }
     }
@@ -2723,7 +2898,7 @@ static afatfsFindClusterStatus_e afatfs_findClusterWithCondition(
             }
             ++*cluster;
             // A bitmap sector describes 4096 clusters; bound CPU work as well as disk I/O per poll.
-            if (++inspected == 256) {
+            if (++inspected == AFATFS_EXFAT_CLUSTER_SCAN_POLL_BUDGET) {
                 return AFATFS_FIND_CLUSTER_IN_PROGRESS;
             }
         }
@@ -2842,7 +3017,7 @@ static afatfsFindClusterStatus_e afatfs_findClusterWithCondition(
  * @return AFATFS_OPERATION_SUCCESS when this step completes, AFATFS_OPERATION_IN_PROGRESS while work is pending,
  * or AFATFS_OPERATION_FAILURE on error.
  */
-static afatfsOperationStatus_e afatfs_fileGetNextCluster(
+static AFATFS_INLINE afatfsOperationStatus_e afatfs_fileGetNextCluster(
     afatfsFilePtr_t file, uint32_t currentCluster, uint32_t *nextCluster)
 {
 #ifdef ASYNCFS_ENABLE_EXFAT
@@ -2853,6 +3028,15 @@ static afatfsOperationStatus_e afatfs_fileGetNextCluster(
             return AFATFS_OPERATION_FAILURE;
         }
         *nextCluster = currentCluster - file->firstCluster + 1 == count ? 0xFFFFFFFF : currentCluster + 1;
+        return AFATFS_OPERATION_SUCCESS;
+    }
+    if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT && file->exfatAllocationExact &&
+        file->type == AFATFS_FILE_TYPE_NORMAL && currentCluster == file->cursorCluster &&
+        file->cursorOffset < file->physicalSize &&
+        file->physicalSize - file->cursorOffset <= afatfs_clusterSize()) {
+        // Allocation already terminated this handle's known final cluster.
+        // Avoid queuing SEEK/cache eviction merely to rediscover that EOC.
+        *nextCluster = 0xFFFFFFFF;
         return AFATFS_OPERATION_SUCCESS;
     }
 #endif
@@ -2995,7 +3179,7 @@ static afatfsOperationStatus_e afatfs_FATFillWithPattern(
         }
 
         if (mirror) {
-            memcpy(mirror, sector.bytes, AFATFS_SECTOR_SIZE);
+            memcpy(mirror, sector.bytes, FAT_SUPPORTED_SECTOR_SIZE);
         }
         fatSectorIndex++;
         eraseSectorCount--;
@@ -3211,7 +3395,8 @@ static bool afatfs_pendingAllocationPeer(const afatfsFile_t *file)
  */
 static bool afatfs_pendingAllocationGroup(void)
 {
-#if defined(AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT) || AFATFS_NUM_CACHE_SECTORS >= 8
+#if defined(AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT) ||                                                            \
+    AFATFS_NUM_CACHE_SECTORS >= AFATFS_PENDING_ALLOCATION_FAST_SCAN_MIN_CACHE_SECTORS
     if (!afatfs.cacheDirtyEntries || afatfs.cacheFlushInProgress ||
         afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_FAT32 || afatfs.sectorsPerCluster != 1) {
         return false;
@@ -3333,7 +3518,7 @@ enum {
 };
 
 #define AFATFS_BATCH_CLEAN_BIT 0x08000000U
-#define AFATFS_BATCH_WINDOW_CLUSTERS (AFATFS_SECTOR_SIZE * 8U)
+#define AFATFS_BATCH_WINDOW_CLUSTERS (FAT_SUPPORTED_SECTOR_SIZE * 8U)
 
 /**
  * @brief Change only the standard clean-shutdown bit, preserving each FAT page independently.
@@ -3464,7 +3649,7 @@ static afatfsOperationStatus_e afatfs_batchDirectoryNext(afatfsBatchRecovery_t *
         state->phase = AFATFS_BATCH_DIRECTORY_NEXT;
         return AFATFS_OPERATION_IN_PROGRESS;
     }
-    if (state->directoryEntry == AFATFS_SECTOR_SIZE / FAT_DIRECTORY_ENTRY_SIZE) {
+    if (state->directoryEntry == FAT_SUPPORTED_SECTOR_SIZE / FAT_DIRECTORY_ENTRY_SIZE) {
         uint32_t next;
         afatfsOperationStatus_e status = afatfs_FATGetNextCluster(state->tableCopy,
             afatfs.currentDirectory.cursorCluster, &next);
@@ -3494,7 +3679,7 @@ static afatfsOperationStatus_e afatfs_batchDirectoryNext(afatfsBatchRecovery_t *
     }
     const fatDirectoryEntry_t *entry = (const fatDirectoryEntry_t *)buffer + state->directoryEntry;
     if (entry->fileName[0] == 0) {
-        state->directoryEntry = AFATFS_SECTOR_SIZE / FAT_DIRECTORY_ENTRY_SIZE;
+        state->directoryEntry = FAT_SUPPORTED_SECTOR_SIZE / FAT_DIRECTORY_ENTRY_SIZE;
         // A zero entry ends this directory, even if allocated slack follows it.
         if (state->resumeChild) {
             return AFATFS_OPERATION_FAILURE;
@@ -3563,7 +3748,7 @@ static afatfsOperationStatus_e afatfs_batchRecoverContinue(void)
     if (afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_FAT32 || afatfs.sectorsPerCluster != 1) {
         return AFATFS_OPERATION_SUCCESS;
     }
-    for (unsigned work = 0; work < 32; work++) {
+    for (unsigned work = 0; work < AFATFS_BATCH_RECOVERY_POLL_BUDGET; work++) {
         if (afatfs.cacheFlushInProgress) {
             return AFATFS_OPERATION_IN_PROGRESS;
         }
@@ -3653,7 +3838,7 @@ static afatfsOperationStatus_e afatfs_batchRecoverContinue(void)
                         break;
                     }
                 }
-                memset(afatfs_cacheSectorGetMemory(state->bitmapIndex), 0, AFATFS_SECTOR_SIZE);
+                memset(afatfs_cacheSectorGetMemory(state->bitmapIndex), 0, FAT_SUPPORTED_SECTOR_SIZE);
                 state->windowAllocated = false;
                 state->windowChanged = false;
                 state->tableCopy = 0;
@@ -3928,7 +4113,7 @@ static afatfsOperationStatus_e afatfs_prepareRequestedBatch(afatfsFile_t *file)
     uint32_t offset = state->searchCluster % AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR;
     uint32_t limit = MIN(state->progress.zeroSector, AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR - offset);
     limit = MIN(limit, afatfs.numClusters + FAT_SMALLEST_LEGAL_CLUSTER_NUMBER - state->searchCluster);
-    limit = MIN(limit, (UINT32_MAX - file->physicalSize) / AFATFS_SECTOR_SIZE);
+    limit = MIN(limit, (UINT32_MAX - file->physicalSize) / FAT_SUPPORTED_SECTOR_SIZE);
     while (count < limit) {
         uint32_t next = sector.fat32[offset + count];
         if (!(ownsReservation && count == 0) && !fat_isFreeSpace(next & 0x0FFFFFFF)) {
@@ -3937,7 +4122,7 @@ static afatfsOperationStatus_e afatfs_prepareRequestedBatch(afatfsFile_t *file)
         sector.fat32[offset + count] = (next & 0xF0000000) | 0x0FFFFFFF;
         count++;
     }
-    memcpy(mirror, sector.bytes, AFATFS_SECTOR_SIZE);
+    memcpy(mirror, sector.bytes, FAT_SUPPORTED_SECTOR_SIZE);
     if (!count) {
         state->phase = AFATFS_APPEND_FREE_CLUSTER_PHASE_FAILURE;
         return AFATFS_OPERATION_FAILURE;
@@ -3948,7 +4133,7 @@ static afatfsOperationStatus_e afatfs_prepareRequestedBatch(afatfsFile_t *file)
         state->progress.zeroSector |= (stride - 1) << 28;
     }
     file->cursorCluster = state->searchCluster;
-    file->physicalSize += count * AFATFS_SECTOR_SIZE;
+    file->physicalSize += count * FAT_SUPPORTED_SECTOR_SIZE;
 #ifdef AFATFS_PIPELINE_ALLOCATION
     file->directoryExact = false;
 #endif
@@ -3970,10 +4155,14 @@ static bool afatfs_collectNext(afatfsFile_t *file)
     uint32_t stride = (state->progress.zeroSector >> 28) + 1;
     uint32_t last = (state->progress.zeroSector & AFATFS_CLUSTER_HINT_MASK) - 1;
     uint32_t candidate = last + stride;
-    if ((last - state->searchCluster) / stride + 1 >= AFATFS_SMALL_WRITE_WINDOW_CLUSTERS ||
+    // The window is at most 128 clusters and stride is at most 16. Compare
+    // its distance directly instead of dividing on each requested cluster.
+    if (AFATFS_SMALL_WRITE_WINDOW_CLUSTERS <= 1 ||
+        last - state->searchCluster >= (AFATFS_SMALL_WRITE_WINDOW_CLUSTERS - 1U) * stride ||
         candidate >= afatfs.numClusters + 2 ||
         candidate / AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR != state->searchCluster / AFATFS_FAT32_FAT_ENTRIES_PER_SECTOR ||
-        (afatfs.lastClusterAllocated & AFATFS_RESERVED_CLUSTER) || file->physicalSize > UINT32_MAX - AFATFS_SECTOR_SIZE) {
+        (afatfs.lastClusterAllocated & AFATFS_RESERVED_CLUSTER) ||
+        file->physicalSize > UINT32_MAX - FAT_SUPPORTED_SECTOR_SIZE) {
         afatfs_sealCollections();
         return false;
     }
@@ -4006,12 +4195,15 @@ static bool afatfs_collectNext(afatfsFile_t *file)
         // read, primary acquisition and mirror acquisition access accounting.
         sector.bytes = afatfs_cacheSectorGetMemory(primaryIndex);
         mirror = afatfs_cacheSectorGetMemory(mirrorIndex);
-        afatfs.cacheDescriptor[primaryIndex].accessTimestamp = ++afatfs.cacheTimer;
         if (!fat_isFreeSpace(sector.fat32[offset] & 0x0FFFFFFFU) || afatfs_clusterIsReserved(candidate)) {
+            afatfs.cacheDescriptor[primaryIndex].accessTimestamp = ++afatfs.cacheTimer;
             afatfs_sealCollections();
             return false;
         }
-        afatfs.cacheDescriptor[primaryIndex].accessTimestamp = ++afatfs.cacheTimer;
+        // Occupancy and reservation checks cannot observe the intermediate age.
+        // Preserve both logical accesses and the final acquisition timestamp.
+        afatfs.cacheTimer += 2;
+        afatfs.cacheDescriptor[primaryIndex].accessTimestamp = afatfs.cacheTimer;
         afatfs.cacheDescriptor[mirrorIndex].accessTimestamp = ++afatfs.cacheTimer;
         afatfs.fsInfoDirty = true;
         sector.fat32[offset] = (sector.fat32[offset] & 0xF0000000U) | 0x0FFFFFFFU;
@@ -4031,11 +4223,11 @@ static bool afatfs_collectNext(afatfsFile_t *file)
             return false;
         }
         sector.fat32[offset] = (sector.fat32[offset] & 0xF0000000U) | 0x0FFFFFFFU;
-        memcpy(mirror, sector.bytes, AFATFS_SECTOR_SIZE);
+        memcpy(mirror, sector.bytes, FAT_SUPPORTED_SECTOR_SIZE);
     }
     state->progress.zeroSector = (state->progress.zeroSector & ~AFATFS_CLUSTER_HINT_MASK) | (candidate + 1);
     file->cursorCluster = candidate;
-    file->physicalSize += AFATFS_SECTOR_SIZE;
+    file->physicalSize += FAT_SUPPORTED_SECTOR_SIZE;
     return true;
 }
 #endif
@@ -4066,7 +4258,7 @@ static afatfsOperationStatus_e afatfs_appendRegularFreeClusterContinue(afatfsFil
 {
     afatfsAppendFreeCluster_t *opState = &file->operation.state.appendFreeCluster;
     afatfsOperationStatus_e status;
-#ifdef AFATFS_ENABLE_FAT_JOURNAL
+#ifdef AFATFS_HAS_FAT_JOURNAL
     if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && afatfs.journal.blockAllocation &&
         opState->phase == AFATFS_APPEND_FREE_CLUSTER_PHASE_FIND_FREESPACE) {
         return AFATFS_OPERATION_IN_PROGRESS;
@@ -4092,7 +4284,7 @@ doMore:
             if (afatfs.cacheFlushInProgress) {
                 return AFATFS_OPERATION_IN_PROGRESS;
             }
-            if (opState->collectIdle == 63) {
+            if (opState->collectIdle == AFATFS_COLLECTION_IDLE_POLL_LIMIT) {
                 afatfs_sealCollections();
                 goto doMore;
             }
@@ -4158,7 +4350,7 @@ doMore:
                     sector.fat32[offset] = (sector.fat32[offset] & 0xF0000000U) | last;
                     opState->progress.zeroSector -= stride;
                 }
-                memcpy(mirror, sector.bytes, AFATFS_SECTOR_SIZE);
+                memcpy(mirror, sector.bytes, FAT_SUPPORTED_SECTOR_SIZE);
             }
             if (opState->previousCluster) {
                 status = afatfs_FATSetNextCluster(opState->previousCluster, opState->searchCluster);
@@ -4310,7 +4502,7 @@ findFreshBatchCluster:
                     if (status != AFATFS_OPERATION_SUCCESS) {
                         return status;
                     }
-                    memset(sector, 0, AFATFS_SECTOR_SIZE);
+                    memset(sector, 0, FAT_SUPPORTED_SECTOR_SIZE);
                     ++opState->progress.zeroSector;
                 }
                 if (!afatfs_flushCache()) {
@@ -4730,7 +4922,7 @@ static AFATFS_INLINE afatfsOperationStatus_e afatfs_appendFreeCluster(afatfsFile
 static bool afatfs_isEndOfAllocatedFile(afatfsFilePtr_t file)
 {
     if (file->type == AFATFS_FILE_TYPE_FAT16_ROOT_DIRECTORY) {
-        return file->cursorOffset >= AFATFS_SECTOR_SIZE * afatfs.rootDirectorySectors;
+        return file->cursorOffset >= FAT_SUPPORTED_SECTOR_SIZE * afatfs.rootDirectorySectors;
     } else {
         return file->cursorCluster == 0 || afatfs_FATIsEndOfChainMarker(file->cursorCluster);
     }
@@ -4750,8 +4942,8 @@ void afatfs_fprefetch(afatfsFilePtr_t file)
     if (((file->mode & AFATFS_FILE_MODE_READ) == 0) || afatfs_fileIsBusy(file) || afatfs_isEndOfAllocatedFile(file)) {
         return;
     }
-    uint32_t inSector = file->cursorOffset % AFATFS_SECTOR_SIZE;
-    uint32_t wanted = (inSector == 0) ? file->cursorOffset : file->cursorOffset - inSector + AFATFS_SECTOR_SIZE;
+    uint32_t inSector = file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE;
+    uint32_t wanted = (inSector == 0) ? file->cursorOffset : file->cursorOffset - inSector + FAT_SUPPORTED_SECTOR_SIZE;
     if (wanted >= file->logicalSize) {
         return; // The file ends in the cursor's sector.
     }
@@ -4854,9 +5046,9 @@ static AFATFS_INLINE uint8_t *afatfs_fileLockCursorSectorForWrite(afatfsFilePtr_
 
         LBA_t physicalSector = afatfs_fileGetCursorPhysicalSector(file);
         uint8_t cacheFlags = AFATFS_CACHE_WRITE | AFATFS_CACHE_LOCK;
-        uint32_t cursorOffsetInSector = file->cursorOffset % AFATFS_SECTOR_SIZE;
-        uint32_t offsetOfStartOfSector = file->cursorOffset & ~((uint32_t)AFATFS_SECTOR_SIZE - 1);
-        uint32_t offsetOfEndOfSector = offsetOfStartOfSector + AFATFS_SECTOR_SIZE;
+        uint32_t cursorOffsetInSector = file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE;
+        uint32_t offsetOfStartOfSector = file->cursorOffset & ~((uint32_t)FAT_SUPPORTED_SECTOR_SIZE - 1);
+        uint32_t offsetOfEndOfSector = offsetOfStartOfSector + FAT_SUPPORTED_SECTOR_SIZE;
 
         /*
          * If there is data before the write point in this sector, or there could be data after the write-point
@@ -4874,7 +5066,7 @@ static AFATFS_INLINE uint8_t *afatfs_fileLockCursorSectorForWrite(afatfsFilePtr_
             uint32_t cursorOffsetInSupercluster = file->cursorOffset & (afatfs_superClusterSize() - 1);
 
             eraseBlockCount = afatfs_fatEntriesPerSector() * afatfs.sectorsPerCluster -
-                cursorOffsetInSupercluster / AFATFS_SECTOR_SIZE;
+                cursorOffsetInSupercluster / FAT_SUPPORTED_SECTOR_SIZE;
         }
 #endif
 
@@ -4913,10 +5105,10 @@ static AFATFS_INLINE uint8_t *afatfs_fileLockCursorSectorForWrite(afatfsFilePtr_
 static bool afatfs_fseekAtomic(afatfsFilePtr_t file, int32_t offset)
 {
     // Seeks within a sector
-    uint32_t newSectorOffset = offset + file->cursorOffset % AFATFS_SECTOR_SIZE;
+    uint32_t newSectorOffset = offset + file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE;
 
-    // i.e. newSectorOffset is non-negative and smaller than AFATFS_SECTOR_SIZE, we're staying within the same sector
-    if (newSectorOffset < AFATFS_SECTOR_SIZE) {
+    // i.e. newSectorOffset is non-negative and smaller than FAT_SUPPORTED_SECTOR_SIZE, we're staying within the same sector
+    if (newSectorOffset < FAT_SUPPORTED_SECTOR_SIZE) {
         file->cursorOffset += offset;
         return true;
     }
@@ -5185,6 +5377,172 @@ bool afatfs_fGetSize(afatfsFilePtr_t file, uint32_t *size)
     }
 }
 
+#ifdef AFATFS_DEBUG
+// Diagnostic only: observe pending phases without advancing them or claiming
+// that their elapsed time is CPU time. Card waits may overlap these phases.
+bool afatfs_metadataOperationPending(afatfsFilePtr_t file)
+{
+    if (file && file->type != AFATFS_FILE_TYPE_NONE && file->operation.active != AFATFS_FILE_OPERATION_NONE) {
+        return true;
+    }
+#ifdef AFATFS_HAS_JOURNAL_ENGINE
+    return afatfs.journal.ready && afatfs.journal.phase != AFATFS_JOURNAL_IDLE;
+#else
+    return false;
+#endif
+}
+
+#ifdef ASYNCFS_ENABLE_EXFAT
+// Observe existing ownership only: do not touch LRU timestamps, allocate a
+// cache page, start I/O or advance the search. Intervals are sampled occupancy,
+// not exclusive CPU time; a card wait may overlap the reported flush/read.
+static uint8_t afatfs_findFreeDiagnosticPhase(const afatfsFile_t *file)
+{
+    if (afatfs.journal.blockAllocation || (afatfs.allocationOwner && afatfs.allocationOwner != file)) {
+        return AFATFS_WRITE_PHASE_ALLOC_FIND;
+    }
+    uint32_t cluster = file->operation.state.appendFreeCluster.searchCluster;
+    if (!afatfs_exfatValidCluster(cluster)) {
+        return AFATFS_WRITE_PHASE_ALLOC_FIND;
+    }
+    uint32_t offset = (cluster - FAT_SMALLEST_LEGAL_CLUSTER_NUMBER) / 8;
+    uint32_t target = offset / afatfs_clusterSize();
+    uint32_t cursor = afatfs.bitmapCursorCluster;
+    uint32_t cursorIndex = afatfs.bitmapCursorIndex;
+    if (!cursor || target < cursorIndex) {
+        cursor = afatfs.bitmapCluster;
+        cursorIndex = 0;
+    }
+    // A fragmented bitmap needs its own FAT walk. Keep it separate rather
+    // than attributing that dependency to scanning bitmap bits or bitmap I/O.
+    if (cursorIndex < target) {
+        return AFATFS_WRITE_PHASE_FIND_BITMAP_CHAIN;
+    }
+    LBA_t sector = afatfs_fileClusterToPhysical(cursor,
+        (offset % afatfs_clusterSize()) / FAT_SUPPORTED_SECTOR_SIZE);
+    bool reusable = false;
+    bool preferred = false;
+    bool releasedDirty = false;
+    for (unsigned index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
+        const afatfsCacheBlockDescriptor_t *entry = &afatfs.cacheDescriptor[index];
+        if (entry->sectorIndex == sector && entry->state != AFATFS_CACHE_STATE_EMPTY) {
+            return entry->state == AFATFS_CACHE_STATE_READING
+                ? AFATFS_WRITE_PHASE_FIND_BITMAP_READ : AFATFS_WRITE_PHASE_FIND_BITMAP_SCAN;
+        }
+        if (entry->state == AFATFS_CACHE_STATE_EMPTY) {
+            reusable = true;
+            preferred = true;
+        } else if (entry->state == AFATFS_CACHE_STATE_IN_SYNC && !entry->locked && !entry->retainCount) {
+            reusable = true;
+            preferred |= entry->discardable;
+        } else if (entry->state == AFATFS_CACHE_STATE_DIRTY && !entry->locked && entry->discardable) {
+            releasedDirty = true;
+        }
+    }
+    if (afatfs.cacheFlushInProgress) {
+        return AFATFS_WRITE_PHASE_FIND_CACHE_FLUSH;
+    }
+    if (!reusable || (!preferred && releasedDirty)) {
+        return AFATFS_WRITE_PHASE_FIND_CACHE_PRESSURE;
+    }
+    // Includes waiting to submit the missing page, not only an active read.
+    return AFATFS_WRITE_PHASE_FIND_BITMAP_READ;
+}
+#endif
+
+uint8_t afatfs_writeDiagnosticPhase(afatfsFilePtr_t file)
+{
+#ifdef AFATFS_HAS_JOURNAL_ENGINE
+    if (afatfs.journal.ready) {
+        switch (afatfs.journal.phase) {
+            case AFATFS_JOURNAL_START:
+                return AFATFS_WRITE_PHASE_JOURNAL_START;
+            case AFATFS_JOURNAL_INDEX_READ:
+                return AFATFS_WRITE_PHASE_JOURNAL_INDEX_READ;
+            case AFATFS_JOURNAL_IMAGE_WRITE:
+                return AFATFS_WRITE_PHASE_JOURNAL_IMAGE_WRITE;
+            case AFATFS_JOURNAL_RECORD_WRITE:
+                return AFATFS_WRITE_PHASE_JOURNAL_RECORD_WRITE;
+            case AFATFS_JOURNAL_RECORD_HEADER:
+                return AFATFS_WRITE_PHASE_JOURNAL_RECORD_HEADER;
+            case AFATFS_JOURNAL_CAPTURE_DONE:
+                return AFATFS_WRITE_PHASE_JOURNAL_CAPTURE_DONE;
+            case AFATFS_JOURNAL_COMMIT:
+                return AFATFS_WRITE_PHASE_JOURNAL_COMMIT;
+            case AFATFS_JOURNAL_ERROR:
+                return AFATFS_WRITE_PHASE_JOURNAL_ERROR;
+            default:
+                break;
+        }
+    }
+#endif
+    if (!file || file->type == AFATFS_FILE_TYPE_NONE || file->operation.active == AFATFS_FILE_OPERATION_NONE) {
+        return AFATFS_WRITE_PHASE_NONE;
+    }
+    if (file->operation.active == AFATFS_FILE_OPERATION_APPEND_FREE_CLUSTER ||
+        file->operation.active == AFATFS_FILE_OPERATION_EXTEND_SUBDIRECTORY) {
+        switch (file->operation.state.appendFreeCluster.phase) {
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_FIND_FREESPACE:
+#ifdef ASYNCFS_ENABLE_EXFAT
+                if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
+                    return afatfs_findFreeDiagnosticPhase(file);
+                }
+#endif
+                return AFATFS_WRITE_PHASE_ALLOC_FIND;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BITMAP:
+                return AFATFS_WRITE_PHASE_ALLOC_BITMAP;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_CONVERT_CHAIN:
+                return AFATFS_WRITE_PHASE_ALLOC_CONVERT_CHAIN;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_ZERO_DIRECTORY:
+                return AFATFS_WRITE_PHASE_ALLOC_ZERO_DIRECTORY;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_FAT_DURABLE:
+                return AFATFS_WRITE_PHASE_ALLOC_FAT_DURABLE;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BITMAP_DURABLE:
+                return AFATFS_WRITE_PHASE_ALLOC_BITMAP_DURABLE;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_UPDATE_FAT1:
+                return AFATFS_WRITE_PHASE_ALLOC_UPDATE_FAT1;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_NEW_CLUSTER_DURABLE:
+                return AFATFS_WRITE_PHASE_ALLOC_NEW_CLUSTER_DURABLE;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_UPDATE_FAT2:
+                return AFATFS_WRITE_PHASE_ALLOC_UPDATE_FAT2;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_UPDATE_FILE_DIRECTORY:
+                return AFATFS_WRITE_PHASE_ALLOC_UPDATE_DIRECTORY;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_COMPLETE:
+                return AFATFS_WRITE_PHASE_ALLOC_COMPLETE;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_FAILURE:
+                return AFATFS_WRITE_PHASE_ALLOC_FAILURE;
+#ifdef AFATFS_PIPELINE_ALLOCATION
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BATCH_FIND:
+                return AFATFS_WRITE_PHASE_ALLOC_BATCH_FIND;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BATCH_LINKS:
+                return AFATFS_WRITE_PHASE_ALLOC_BATCH_LINKS;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BATCH_MARK_DURABLE:
+                return AFATFS_WRITE_PHASE_ALLOC_BATCH_DURABLE;
+            case AFATFS_APPEND_FREE_CLUSTER_PHASE_COLLECT:
+                return AFATFS_WRITE_PHASE_ALLOC_COLLECT;
+#endif
+            default:
+                return AFATFS_WRITE_PHASE_FILE_OPERATION;
+        }
+    }
+#ifdef AFATFS_USE_FREEFILE
+    if (file->operation.active == AFATFS_FILE_OPERATION_APPEND_SUPERCLUSTER) {
+        switch (file->operation.state.appendSupercluster.phase) {
+            case AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FAT:
+                return AFATFS_WRITE_PHASE_SUPERCLUSTER_FAT;
+            case AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FILE_DIRECTORY:
+                return AFATFS_WRITE_PHASE_SUPERCLUSTER_DIRECTORY;
+            default:
+                return AFATFS_WRITE_PHASE_SUPERCLUSTER_SETUP;
+        }
+    }
+#endif
+    return file->operation.active == AFATFS_FILE_OPERATION_SEEK ? AFATFS_WRITE_PHASE_FAT_CURSOR
+                                                             : AFATFS_WRITE_PHASE_FILE_OPERATION;
+}
+
+#endif
+
 /**
  * @brief Read the native FAT directory information associated with an open file.
  *
@@ -5254,7 +5612,7 @@ afatfsOperationStatus_e afatfs_findNext(
     uint8_t *sector;
 
     if (finder->entryIndex == AFATFS_FILES_PER_DIRECTORY_SECTOR - 1) {
-        if (afatfs_fseekAtomic(directory, AFATFS_SECTOR_SIZE)) {
+        if (afatfs_fseekAtomic(directory, FAT_SUPPORTED_SECTOR_SIZE)) {
             finder->entryIndex = -1;
             // Fall through to read the first entry of that new sector
         } else {
@@ -5385,7 +5743,7 @@ doMore:
                     return status;
                 }
 
-                memset(sectorBuffer, 0, AFATFS_SECTOR_SIZE);
+                memset(sectorBuffer, 0, FAT_SUPPORTED_SECTOR_SIZE);
 
                 // If this is the first sector of a non-root directory, create the "." and ".." entries
                 if (afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_EXFAT &&
@@ -5408,7 +5766,7 @@ doMore:
 
                 if (sectorInCluster < afatfs.sectorsPerCluster - 1) {
                     // Move to next sector
-                    afatfs_assert(afatfs_fseekAtomic(directory, AFATFS_SECTOR_SIZE));
+                    afatfs_assert(afatfs_fseekAtomic(directory, FAT_SUPPORTED_SECTOR_SIZE));
                     sectorInCluster++;
                     physicalSector++;
                 } else {
@@ -5417,7 +5775,7 @@ doMore:
             }
 
             // Seek back to the beginning of the cluster
-            afatfs_assert(afatfs_fseekAtomic(directory, -AFATFS_SECTOR_SIZE * (afatfs.sectorsPerCluster - 1)));
+            afatfs_assert(afatfs_fseekAtomic(directory, -FAT_SUPPORTED_SECTOR_SIZE * (afatfs.sectorsPerCluster - 1)));
             opState->phase = AFATFS_EXTEND_SUBDIRECTORY_PHASE_SUCCESS;
             goto doMore;
             break;
@@ -5989,7 +6347,7 @@ static bool afatfs_fileOpenAllowed(afatfsFilePtr_t file)
             return false;
         }
 #endif
-#ifdef AFATFS_ENABLE_FAT_JOURNAL
+#ifdef AFATFS_HAS_FAT_JOURNAL
         if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && afatfs.journal.ready &&
             file->firstCluster == afatfs.journal.firstCluster) {
             return false;
@@ -6313,7 +6671,7 @@ static void afatfs_funlinkContinue(afatfsFilePtr_t file)
                     &sector, AFATFS_CACHE_READ, 0) != AFATFS_OPERATION_SUCCESS) {
                 return;
             }
-            for (unsigned n = 0; n < AFATFS_SECTOR_SIZE; n += FAT_DIRECTORY_ENTRY_SIZE) {
+            for (unsigned n = 0; n < FAT_SUPPORTED_SECTOR_SIZE; n += FAT_DIRECTORY_ENTRY_SIZE) {
                 fatDirectoryEntry_t *entry = (fatDirectoryEntry_t *)(sector + n);
                 if (!sector[n]) {
                     empty = true;
@@ -6497,7 +6855,8 @@ static afatfsFilePtr_t afatfs_createFile(
         afatfs_request->operation == AFATFS_API_RENAME && name == afatfs_request->otherName &&
         (fileMode & AFATFS_FILE_MODE_EXCLUSIVE_CREATE)) {
         afatfsFilePtr_t source = afatfs_request->file;
-        unsigned names = 2 + (((exFatStreamEntry_t *)(source->exfatEntries + 32))->nameLength + 14) / 15;
+        unsigned names = 2 +
+            (((exFatStreamEntry_t *)(source->exfatEntries + 32))->nameLength + 14) / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY;
         opState->location.exfat.extraEntryCount = (uint8_t)(source->exfatEntryCount - names);
     }
 #endif
@@ -6508,7 +6867,7 @@ static afatfsFilePtr_t afatfs_createFile(
         }
         return file;
     }
-#ifdef AFATFS_ENABLE_FAT_JOURNAL
+#ifdef AFATFS_HAS_FAT_JOURNAL
     if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 &&
         (fileMode &
             (AFATFS_FILE_MODE_CREATE | AFATFS_FILE_MODE_WRITE | AFATFS_FILE_MODE_APPEND | AFATFS_FILE_MODE_METADATA)) &&
@@ -6516,7 +6875,14 @@ static afatfsFilePtr_t afatfs_createFile(
             file == &afatfs.openFiles[0])) {
         const char *reserved = AFATFS_JOURNAL_NAME;
         unsigned index = 0;
-        while (name[index] && reserved[index] && afatfs_lfnUpper((uint8_t)name[index]) == (uint8_t)reserved[index]) {
+        while (name[index] && reserved[index]) {
+            unsigned character = (uint8_t)name[index];
+            if (character >= 'a' && character <= 'z') {
+                character -= 'a' - 'A';
+            }
+            if (character != (uint8_t)reserved[index]) {
+                break;
+            }
             index++;
         }
         if (!name[index] && !reserved[index]) {
@@ -6551,7 +6917,7 @@ static afatfsFilePtr_t afatfs_createFile(
                 dot = true;
                 continue;
             }
-            if (c <= 32 || c >= 127 || strchr("\"*+,/:;<=>?[\\]|", c)) {
+            if (c <= AFATFS_ASCII_FIRST_PRINTABLE || c >= AFATFS_ASCII_DELETE || strchr("\"*+,/:;<=>?[\\]|", c)) {
                 valid = false;
             }
             if (dot) {
@@ -6559,7 +6925,7 @@ static afatfsFilePtr_t afatfs_createFile(
             } else {
                 base++;
             }
-            if (base > 8 || extension > 3) {
+            if (base > FAT_SHORT_NAME_BASE_LENGTH || extension > FAT_SHORT_NAME_EXTENSION_LENGTH) {
                 valid = false;
                 break;
             }
@@ -6665,7 +7031,7 @@ static afatfsFilePtr_t afatfs_createFile(
             bool valid = length > 0 && length < FAT_LONG_FILENAME_LENGTH && strcmp(name, "..") != 0;
             for (size_t n = 0; n < length; n++) {
                 unsigned char ch = (unsigned char)name[n];
-                if (ch < 32 || ch >= 127 || strchr("\"*/:<>?\\|", ch)) {
+                if (ch < AFATFS_ASCII_FIRST_PRINTABLE || ch >= AFATFS_ASCII_DELETE || strchr("\"*/:<>?\\|", ch)) {
                     valid = false;
                 }
             }
@@ -6754,7 +7120,8 @@ static afatfsOperationStatus_e afatfs_syncFileContinue(afatfsFilePtr_t file, uin
         needsCommit = file->modified || !file->directoryExact;
 #endif
 #ifdef ASYNCFS_ENABLE_EXFAT
-        if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT && file->exfatEntryCount >= 3) {
+        if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT &&
+            file->exfatEntryCount >= AFATFS_EXFAT_MIN_FILE_ENTRIES) {
             const exFatStreamEntry_t *stream =
                 (const exFatStreamEntry_t *)(file->exfatEntries + FAT_DIRECTORY_ENTRY_SIZE);
             needsCommit = file->dataDirty || stream->dataSize != file->logicalSize ||
@@ -7196,14 +7563,14 @@ int afatfs_fputc(afatfsFilePtr_t file, uint8_t character)
         return afatfs_fwrite(file, &character, 1) == 1 ? 1 : -1;
     }
 #endif
-    uint32_t cursorOffsetInSector = file->cursorOffset % AFATFS_SECTOR_SIZE;
+    uint32_t cursorOffsetInSector = file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE;
 
     int cacheIndex = file->writeLockedCacheIndex;
 
     /* If we've already locked the current sector in the cache, and we won't be completing the sector, we won't
      * be caching/uncaching/seeking, so we can just run this simpler fast case.
      */
-    if (cacheIndex != -1 && cursorOffsetInSector != AFATFS_SECTOR_SIZE - 1) {
+    if (cacheIndex != -1 && cursorOffsetInSector != FAT_SUPPORTED_SECTOR_SIZE - 1) {
         afatfs_cacheSectorGetMemory(cacheIndex)[cursorOffsetInSector] = character;
         file->cursorOffset++;
         file->modified = true;
@@ -7275,7 +7642,7 @@ uint32_t afatfs_fwrite(afatfsFilePtr_t file, const uint8_t *buffer, uint32_t len
             if (file->exfatNoFatChain) {
                 status =
                     afatfs_cacheSector(afatfs_fileClusterToPhysical(file->firstCluster + offset / afatfs_clusterSize(),
-                                           (offset % afatfs_clusterSize()) / AFATFS_SECTOR_SIZE),
+                                           (offset % afatfs_clusterSize()) / FAT_SUPPORTED_SECTOR_SIZE),
                         &zeroSector, AFATFS_CACHE_READ | AFATFS_CACHE_WRITE, 0);
             } else {
                 status = afatfs_exfatStreamSector(file->firstCluster, offset, &file->zeroCursorCluster,
@@ -7284,20 +7651,21 @@ uint32_t afatfs_fwrite(afatfsFilePtr_t file, const uint8_t *buffer, uint32_t len
             if (status != AFATFS_OPERATION_SUCCESS) {
                 return 0;
             }
-            uint32_t count = MIN(AFATFS_SECTOR_SIZE - offset % AFATFS_SECTOR_SIZE, file->cursorOffset - offset);
-            memset(zeroSector + offset % AFATFS_SECTOR_SIZE, 0, count);
+            uint32_t count =
+                MIN(FAT_SUPPORTED_SECTOR_SIZE - offset % FAT_SUPPORTED_SECTOR_SIZE, file->cursorOffset - offset);
+            memset(zeroSector + offset % FAT_SUPPORTED_SECTOR_SIZE, 0, count);
             file->validDataLength += count;
         }
         len = MIN(len, UINT32_MAX - file->cursorOffset);
     }
 #endif
 
-    uint32_t cursorOffsetInSector = file->cursorOffset % AFATFS_SECTOR_SIZE;
+    uint32_t cursorOffsetInSector = file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE;
     uint32_t writtenBytes = 0;
 
     while (len > 0) {
-        uint32_t bytesToWriteThisSector = MIN(AFATFS_SECTOR_SIZE - cursorOffsetInSector, len);
-        bool writingFullSector = (bytesToWriteThisSector == AFATFS_SECTOR_SIZE);
+        uint32_t bytesToWriteThisSector = MIN(FAT_SUPPORTED_SECTOR_SIZE - cursorOffsetInSector, len);
+        bool writingFullSector = (bytesToWriteThisSector == FAT_SUPPORTED_SECTOR_SIZE);
         uint8_t *sectorBuffer;
 
 #ifdef AFATFS_PIPELINE_ALLOCATION
@@ -7307,16 +7675,19 @@ uint32_t afatfs_fwrite(afatfsFilePtr_t file, const uint8_t *buffer, uint32_t len
         if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && afatfs.sectorsPerCluster == 1 &&
             file->type == AFATFS_FILE_TYPE_NORMAL && file->writeLockedCacheIndex == -1 &&
             AFATFS_REQUESTED_BATCH_CLUSTERS > 1 &&
-            (len >= 2 * AFATFS_SECTOR_SIZE || (AFATFS_SMALL_WRITE_WINDOW_CLUSTERS && len < AFATFS_SECTOR_SIZE)) &&
+            (len >= 2 * FAT_SUPPORTED_SECTOR_SIZE ||
+                (AFATFS_SMALL_WRITE_WINDOW_CLUSTERS && len < FAT_SUPPORTED_SECTOR_SIZE)) &&
             file->operation.active == AFATFS_FILE_OPERATION_NONE && afatfs_isEndOfAllocatedFile(file)) {
             file->operation.active = AFATFS_FILE_OPERATION_APPEND_FREE_CLUSTER;
             afatfs_appendRegularFreeClusterInitOperationState(&file->operation.state.appendFreeCluster,
                 file->cursorPreviousCluster);
             file->operation.state.appendFreeCluster.phase = AFATFS_APPEND_FREE_CLUSTER_PHASE_BATCH_FIND;
-            file->operation.state.appendFreeCluster.progress.zeroSector = MAX(1, MIN(len / AFATFS_SECTOR_SIZE, AFATFS_REQUESTED_BATCH_CLUSTERS));
+            file->operation.state.appendFreeCluster.progress.zeroSector =
+                MAX(1, MIN(len / FAT_SUPPORTED_SECTOR_SIZE, AFATFS_REQUESTED_BATCH_CLUSTERS));
             // Native FAT32 otherwise does not use the exFAT wrap marker.
             file->operation.state.appendFreeCluster.wrapped = true;
-            file->operation.state.appendFreeCluster.collecting = AFATFS_SMALL_WRITE_WINDOW_CLUSTERS && len < AFATFS_SECTOR_SIZE;
+            file->operation.state.appendFreeCluster.collecting =
+                AFATFS_SMALL_WRITE_WINDOW_CLUSTERS && len < FAT_SUPPORTED_SECTOR_SIZE;
             break;
         }
 #endif
@@ -7337,19 +7708,19 @@ uint32_t afatfs_fwrite(afatfsFilePtr_t file, const uint8_t *buffer, uint32_t len
             file->operation.state.appendFreeCluster.collectIdle = 0;
             file->cursorOffset += bytesToWriteThisSector;
             afatfs_fileUpdateFilesize(file);
-            if (cursorOffsetInSector + bytesToWriteThisSector == AFATFS_SECTOR_SIZE) {
+            if (cursorOffsetInSector + bytesToWriteThisSector == FAT_SUPPORTED_SECTOR_SIZE) {
                 afatfs_fileUnlockCacheSector(file);
                 file->cursorPreviousCluster = file->cursorCluster;
                 file->cursorCluster = 0;
             }
             len -= bytesToWriteThisSector;
             buffer += bytesToWriteThisSector;
-            cursorOffsetInSector = file->cursorOffset % AFATFS_SECTOR_SIZE;
+            cursorOffsetInSector = file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE;
             continue;
         }
 #endif
 
-        if (cursorOffsetInSector + bytesToWriteThisSector < AFATFS_SECTOR_SIZE) {
+        if (cursorOffsetInSector + bytesToWriteThisSector < FAT_SUPPORTED_SECTOR_SIZE) {
             // The request ends within the locked page; no seek state changes.
             file->cursorOffset += bytesToWriteThisSector;
             return writtenBytes;
@@ -7397,7 +7768,7 @@ uint32_t afatfs_fwrite(afatfsFilePtr_t file, const uint8_t *buffer, uint32_t len
  *     EOF was reached (check afatfs_feof())
  *
  * Fewer bytes than requested will be read when:
- *     The read spans a AFATFS_SECTOR_SIZE boundary and the following sector was not available in the cache yet.
+ *     The read spans a FAT_SUPPORTED_SECTOR_SIZE boundary and the following sector was not available in the cache yet.
  * @param file File handle whose cursor, metadata or pending operation is accessed.
  * @param buffer Destination with room for at least len bytes; only the returned prefix is written.
  * @param len Maximum number of bytes requested by the caller.
@@ -7436,10 +7807,10 @@ uint32_t afatfs_fread(afatfsFilePtr_t file, uint8_t *buffer, uint32_t len)
     len = MIN(file->logicalSize - file->cursorOffset, len);
 
     uint32_t readBytes = 0;
-    uint32_t cursorOffsetInSector = file->cursorOffset % AFATFS_SECTOR_SIZE;
+    uint32_t cursorOffsetInSector = file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE;
 
     while (len > 0) {
-        uint32_t bytesToReadThisSector = MIN(AFATFS_SECTOR_SIZE - cursorOffsetInSector, len);
+        uint32_t bytesToReadThisSector = MIN(FAT_SUPPORTED_SECTOR_SIZE - cursorOffsetInSector, len);
         uint8_t *sectorBuffer;
 
         sectorBuffer = afatfs_fileRetainCursorSectorForRead(file);
@@ -7452,9 +7823,9 @@ uint32_t afatfs_fread(afatfsFilePtr_t file, uint8_t *buffer, uint32_t len)
         }
 
 #if defined(AFATFS_PIPELINE_ALLOCATION) && !defined(AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT)
-        if (bytesToReadThisSector == AFATFS_SECTOR_SIZE) {
+        if (bytesToReadThisSector == FAT_SUPPORTED_SECTOR_SIZE) {
             // A full-sector read starts at offset zero. Expose its fixed size.
-            memcpy(buffer, sectorBuffer, AFATFS_SECTOR_SIZE);
+            memcpy(buffer, sectorBuffer, FAT_SUPPORTED_SECTOR_SIZE);
         } else {
             memcpy(buffer, sectorBuffer + cursorOffsetInSector, bytesToReadThisSector);
         }
@@ -7473,9 +7844,9 @@ uint32_t afatfs_fread(afatfsFilePtr_t file, uint8_t *buffer, uint32_t len)
         readBytes += bytesToReadThisSector;
 
 #if defined(AFATFS_PIPELINE_ALLOCATION) && !defined(AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT)
-        if (len < AFATFS_SECTOR_SIZE - cursorOffsetInSector) {
+        if (len < FAT_SUPPORTED_SECTOR_SIZE - cursorOffsetInSector) {
 #else
-        if (cursorOffsetInSector + bytesToReadThisSector < AFATFS_SECTOR_SIZE) {
+        if (cursorOffsetInSector + bytesToReadThisSector < FAT_SUPPORTED_SECTOR_SIZE) {
 #endif
             // This request ends inside the retained sector; no seek state can change.
             file->cursorOffset += bytesToReadThisSector;
@@ -7638,7 +8009,7 @@ static void afatfs_fileOperationsPoll()
                 if (afatfs.cacheFlushInProgress) {
                     continue;
                 }
-                if (file->operation.state.appendFreeCluster.collectIdle != 63) {
+                if (file->operation.state.appendFreeCluster.collectIdle != AFATFS_COLLECTION_IDLE_POLL_LIMIT) {
                     file->operation.state.appendFreeCluster.collectIdle++;
                     continue;
                 }
@@ -7891,7 +8262,7 @@ doMore:
         }
 #endif
 
-#ifdef AFATFS_ENABLE_FAT_JOURNAL
+#ifdef AFATFS_HAS_FAT_JOURNAL
         case AFATFS_INITIALIZATION_FAT_JOURNAL:
             if (afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_FAT32 ||
                 afatfs_fatJournalMount() == AFATFS_OPERATION_SUCCESS) {
@@ -8020,7 +8391,7 @@ void afatfs_poll()
         if (afatfs_apiPollFormat()) {
             return;
         }
-#ifdef AFATFS_ENABLE_JOURNAL
+#ifdef AFATFS_HAS_JOURNAL_ENGINE
         afatfs_journalPoll();
         if (!afatfs_deferBackgroundFlush()) {
             afatfs_flushCache();
@@ -8498,7 +8869,7 @@ static bool afatfs_bufferReusableSector(const afatfsCacheBlockDescriptor_t *desc
 static uint32_t afatfs_bufferFileTail(afatfsFilePtr_t file, int cacheIndex)
 {
     return afatfs_bufferWritableFile(file) && file->writeLockedCacheIndex == cacheIndex
-        ? AFATFS_SECTOR_SIZE - file->cursorOffset % AFATFS_SECTOR_SIZE
+        ? FAT_SUPPORTED_SECTOR_SIZE - file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE
         : 0;
 }
 
@@ -8520,7 +8891,7 @@ uint32_t afatfs_getFileFreeBufferSpace(afatfsFilePtr_t file)
     for (int i = 0; i < AFATFS_NUM_CACHE_SECTORS; i++) {
         const afatfsCacheBlockDescriptor_t *descriptor = &afatfs.cacheDescriptor[i];
         if (afatfs_bufferReusableSector(descriptor)) {
-            result += AFATFS_SECTOR_SIZE;
+            result += FAT_SUPPORTED_SECTOR_SIZE;
         } else if (descriptor->state == AFATFS_CACHE_STATE_DIRTY && descriptor->locked) {
             result += afatfs_bufferFileTail(file, i);
         }
@@ -8545,7 +8916,7 @@ uint32_t afatfs_getFreeBufferSpace()
     for (int i = 0; i < AFATFS_NUM_CACHE_SECTORS; i++) {
         const afatfsCacheBlockDescriptor_t *descriptor = &afatfs.cacheDescriptor[i];
         if (afatfs_bufferReusableSector(descriptor)) {
-            result += AFATFS_SECTOR_SIZE;
+            result += FAT_SUPPORTED_SECTOR_SIZE;
         } else if (descriptor->state == AFATFS_CACHE_STATE_DIRTY && descriptor->locked) {
             uint32_t available = 0;
             for (int n = 0; n < AFATFS_MAX_OPEN_FILES; n++) {
@@ -8648,7 +9019,7 @@ static afatfsOperationStatus_e afatfs_apiError(afatfsError_e error)
 static unsigned afatfs_apiUpper(unsigned character)
 {
 #ifdef ASYNCFS_ENABLE_EXFAT
-    if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT && character < 128) {
+    if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT && character < AFATFS_ASCII_CODEPOINT_COUNT) {
         return afatfs.upcaseAscii[character];
     }
 #endif
@@ -8666,13 +9037,13 @@ static unsigned afatfs_apiUpper(unsigned character)
 static void afatfs_apiShortName(char *out, const uint8_t *name, uint8_t caseFlags)
 {
     unsigned n = 0;
-    for (unsigned i = 0; i < 8 && name[i] != ' '; i++) {
+    for (unsigned i = 0; i < FAT_SHORT_NAME_BASE_LENGTH && name[i] != ' '; i++) {
         unsigned character = name[i];
         out[n++] = (char)((caseFlags & 0x08) && character >= 'A' && character <= 'Z' ? character + 32 : character);
     }
-    if (name[8] != ' ') {
+    if (name[FAT_SHORT_NAME_BASE_LENGTH] != ' ') {
         out[n++] = '.';
-        for (unsigned i = 8; i < 11 && name[i] != ' '; i++) {
+        for (unsigned i = FAT_SHORT_NAME_BASE_LENGTH; i < FAT_FILENAME_LENGTH && name[i] != ' '; i++) {
             unsigned character = name[i];
             out[n++] = (char)((caseFlags & 0x10) && character >= 'A' && character <= 'Z' ? character + 32 : character);
         }
@@ -8743,8 +9114,9 @@ afatfsOperationStatus_e afatfs_fstat(afatfsFilePtr_t file, afatfsFileInfo_t *inf
         info->modified = ((uint32_t)primary->lastWriteDate << 16) | primary->lastWriteTime;
         info->accessed = ((uint32_t)primary->lastAccessDate << 16) | primary->lastAccessTime;
         for (unsigned n = 0; n < stream->nameLength; n++) {
-            const uint8_t *buffer = file->exfatEntries + (2 + n / 15) * 32 + 2 + n % 15 * 2;
-            if (buffer[1] || buffer[0] >= 128) {
+            const uint8_t *buffer = file->exfatEntries + (2 + n / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY) * 32 + 2 +
+                n % AFATFS_EXFAT_NAME_UNITS_PER_ENTRY * 2;
+            if (buffer[1] || buffer[0] >= AFATFS_ASCII_CODEPOINT_COUNT) {
                 return afatfs_apiError(AFATFS_ERROR_UNSUPPORTED);
             }
             info->name[n] = (char)buffer[0];
@@ -8929,7 +9301,7 @@ static afatfsOperationStatus_e afatfs_apiReadDirectory(afatfsDirectory_t *dir, a
         return afatfs_apiError(AFATFS_ERROR_INVALID_PARAMETER);
     }
     dir->output = info;
-    for (unsigned budget = 0; budget < 16; budget++) {
+    for (unsigned budget = 0; budget < AFATFS_API_DIRECTORY_POLL_BUDGET; budget++) {
         uint8_t *bytes;
         afatfsDirEntryPointer_t pos;
         afatfsOperationStatus_e status = afatfs_apiDirectoryEntry(dir, &bytes, &pos);
@@ -8964,7 +9336,7 @@ static afatfsOperationStatus_e afatfs_apiReadDirectory(afatfsDirectory_t *dir, a
                 dir->nameState.exfat.entryIndex = 0;
                 dir->nameState.exfat.nameWritten = 0;
             }
-            for (unsigned n = 0; n < 32; n++) {
+            for (unsigned n = 0; n < FAT_DIRECTORY_ENTRY_SIZE; n++) {
                 if (dir->nameState.exfat.entryIndex == 0 && (n == 2 || n == 3)) {
                     continue;
                 }
@@ -8990,9 +9362,10 @@ static afatfsOperationStatus_e afatfs_apiReadDirectory(afatfsDirectory_t *dir, a
                 if (bytes[0] != EXFAT_DIR_FILENAME) {
                     return afatfs_apiError(AFATFS_ERROR_BAD_FILESYSTEM_HEADER);
                 }
-                for (unsigned n = 0; n < 15 && dir->nameState.exfat.nameWritten < dir->nameState.exfat.nameLength;
-                    n++) {
-                    if (!bytes[2 + n * 2] || bytes[2 + n * 2] >= 128 || bytes[3 + n * 2]) {
+                for (unsigned n = 0; n < AFATFS_EXFAT_NAME_UNITS_PER_ENTRY &&
+                     dir->nameState.exfat.nameWritten < dir->nameState.exfat.nameLength;
+                     n++) {
+                    if (!bytes[2 + n * 2] || bytes[2 + n * 2] >= AFATFS_ASCII_CODEPOINT_COUNT || bytes[3 + n * 2]) {
                         return afatfs_apiError(AFATFS_ERROR_UNSUPPORTED);
                     }
                     info->name[dir->nameState.exfat.nameWritten++] = (char)bytes[2 + n * 2];
@@ -9574,11 +9947,12 @@ bool afatfs_getlabel(afatfsRequest_t *request, afatfsVolumeInfo_t *info, afatfsR
  */
 bool afatfs_setlabel(afatfsRequest_t *request, const char *name, afatfsResultCallback_t callback, void *user)
 {
-    if (!name || strlen(name) > 11) {
+    if (!name || strlen(name) > FAT_FILENAME_LENGTH) {
         return false;
     }
     for (unsigned n = 0; name[n]; n++) {
-        if ((uint8_t)name[n] < 32 || (uint8_t)name[n] >= 127 || strchr("\"*+,./:;<=>?[\\]|", name[n])) {
+        if ((uint8_t)name[n] < AFATFS_ASCII_FIRST_PRINTABLE || (uint8_t)name[n] >= AFATFS_ASCII_DELETE ||
+            strchr("\"*+,./:;<=>?[\\]|", name[n])) {
             afatfs.lastError = AFATFS_ERROR_INVALID_NAME;
             return false;
         }
@@ -9629,7 +10003,8 @@ static void afatfs_apiFree(afatfsRequest_t *request)
         }
         request->phase = 1;
     }
-    for (unsigned budget = 0; budget < 128 && request->value[0] - 2 < afatfs.numClusters; budget++) {
+    for (unsigned budget = 0; budget < AFATFS_API_FREE_SCAN_POLL_BUDGET && request->value[0] - 2 < afatfs.numClusters;
+         budget++) {
         bool free;
 #ifdef ASYNCFS_ENABLE_EXFAT
         if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
@@ -9728,12 +10103,12 @@ static void afatfs_apiLabel(afatfsRequest_t *request)
             afatfsVolumeInfo_t *info = (afatfsVolumeInfo_t *)request->output;
             if (label) {
                 if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
-                    if (entry[1] > 11) {
+                    if (entry[1] > FAT_FILENAME_LENGTH) {
                         afatfs_apiFinish(AFATFS_ERROR_UNSUPPORTED);
                         return;
                     }
                     for (unsigned n = 0; n < entry[1]; n++) {
-                        if (entry[3 + 2 * n] || entry[2 + 2 * n] >= 128) {
+                        if (entry[3 + 2 * n] || entry[2 + 2 * n] >= AFATFS_ASCII_CODEPOINT_COUNT) {
                             afatfs_apiFinish(AFATFS_ERROR_UNSUPPORTED);
                             return;
                         }
@@ -10054,8 +10429,10 @@ static void afatfs_apiRename(afatfsRequest_t *request)
 #ifdef ASYNCFS_ENABLE_EXFAT
         if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
             unsigned extras = source->exfatEntryCount - 2 -
-                (((exFatStreamEntry_t *)(source->exfatEntries + 32))->nameLength + 14) / 15;
-            if (2 + (strlen(request->otherName) + 14) / 15 + extras > AFATFS_EXFAT_MAX_ENTRIES) {
+                (((exFatStreamEntry_t *)(source->exfatEntries + 32))->nameLength + 14) /
+                    AFATFS_EXFAT_NAME_UNITS_PER_ENTRY;
+            if (2 + (strlen(request->otherName) + 14) / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY + extras >
+                AFATFS_EXFAT_MAX_ENTRIES) {
                 request->result = AFATFS_ERROR_UNSUPPORTED;
                 afatfs_apiClose(request);
                 return;
@@ -10109,6 +10486,7 @@ static void afatfs_apiRename(afatfsRequest_t *request)
             target->validDataLength = source->validDataLength;
             target->committedDataLength = source->committedDataLength;
             target->exfatNoFatChain = source->exfatNoFatChain;
+            target->exfatAllocationExact = source->exfatAllocationExact;
             memcpy(target->exfatEntries + 4, source->exfatEntries + 4, 28);
             exFatStreamEntry_t *stream = (exFatStreamEntry_t *)(target->exfatEntries + 32);
             stream->flags = 1 | (target->exfatNoFatChain ? 2 : 0);
@@ -10481,7 +10859,7 @@ static void afatfs_apiText(afatfsRequest_t *request)
         }
     } else if (request->operation == AFATFS_API_GETS) {
         char *buffer = (char *)request->output;
-        for (unsigned budget = 0; budget < 64; budget++) {
+        for (unsigned budget = 0; budget < AFATFS_API_LINE_READ_POLL_BUDGET; budget++) {
             if (request->transferred + 1 >= request->value[0] || afatfs_feof(file)) {
                 afatfs_apiFinish(AFATFS_ERROR_NONE);
                 return;
@@ -10578,7 +10956,7 @@ static void afatfs_apiExpand(afatfsRequest_t *request)
         request->phase = 1;
     }
     if (request->phase == 1) {
-        for (unsigned budget = 0; budget < 128; budget++) {
+        for (unsigned budget = 0; budget < AFATFS_API_EXPAND_SCAN_POLL_BUDGET; budget++) {
             if (request->value[2] - 2 >= afatfs.numClusters) {
                 afatfs_apiFinish(AFATFS_ERROR_NO_SPACE);
                 return;
@@ -10645,6 +11023,7 @@ static void afatfs_apiExpand(afatfsRequest_t *request)
 #ifdef ASYNCFS_ENABLE_EXFAT
             if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
                 file->exfatNoFatChain = true;
+                file->exfatAllocationExact = true;
                 file->validDataLength = file->committedDataLength = 0;
             }
 #endif
@@ -10926,7 +11305,7 @@ static bool afatfs_formatBegin(
 bool afatfs_mkfs(
     afatfsRequest_t *request, const afatfsFormatOptions_t *options, afatfsResultCallback_t callback, void *user)
 {
-    if (!options || !options->startSector || options->sectorCount < 128 ||
+    if (!options || !options->startSector || options->sectorCount < AFATFS_FORMAT_MIN_VOLUME_SECTORS ||
         options->sectorCount > UINT32_MAX - options->startSector ||
         (options->type != FAT_FILESYSTEM_TYPE_FAT16 && options->type != FAT_FILESYSTEM_TYPE_FAT32
 #ifdef ASYNCFS_ENABLE_EXFAT
@@ -10945,7 +11324,7 @@ bool afatfs_mkfs(
             afatfs.lastError = AFATFS_ERROR_INVALID_PARAMETER;
             return false;
         }
-        uint32_t reserved = options->type == FAT_FILESYSTEM_TYPE_EXFAT ? 24
+        uint32_t reserved = options->type == FAT_FILESYSTEM_TYPE_EXFAT ? AFATFS_EXFAT_BOOT_RESERVED_SECTORS
             : options->type == FAT_FILESYSTEM_TYPE_FAT32               ? 32
                                                                        : 1;
         uint32_t fats = options->type == FAT_FILESYSTEM_TYPE_EXFAT ? 1 : 2;
@@ -10953,7 +11332,7 @@ bool afatfs_mkfs(
         fatSectors = (uint32_t)((((uint64_t)options->sectorCount / spc + 2) *
                                         (options->type == FAT_FILESYSTEM_TYPE_FAT16 ? 2 : 4) +
                                     511) /
-            512);
+            FAT_SUPPORTED_SECTOR_SIZE);
         uint64_t start = (uint64_t)reserved + (uint64_t)fats * fatSectors + root;
         if (options->type == FAT_FILESYSTEM_TYPE_EXFAT) {
             start = (start + spc - 1) / spc * spc;
@@ -10989,7 +11368,8 @@ bool afatfs_mkfs(
     request->value[4] = clusters;
     request->value[12] = options->type;
     if (options->type == FAT_FILESYSTEM_TYPE_EXFAT) {
-        request->value[5] = (uint32_t)(((uint64_t)clusters + 7) / 8 + (uint64_t)spc * 512 - 1) / (spc * 512);
+        request->value[5] = (uint32_t)(((uint64_t)clusters + 7) / 8 + (uint64_t)spc * FAT_SUPPORTED_SECTOR_SIZE - 1) /
+            (spc * FAT_SUPPORTED_SECTOR_SIZE);
         request->value[6] = 2 + request->value[5];
         request->value[7] = request->value[6] + 1;
         request->value[11] = request->value[5] + 2;
@@ -11035,7 +11415,7 @@ bool afatfs_fdisk(
             return false;
         }
     }
-    for (unsigned n = 0; n < 4; n++) {
+    for (unsigned n = 0; n < MBR_PRIMARY_PARTITION_COUNT; n++) {
         if (!options->length[n]) {
             continue;
         }
@@ -11064,8 +11444,8 @@ bool afatfs_fdisk(
  */
 static void afatfs_formatUpcase(uint8_t *buffer)
 {
-    memset(buffer, 0, 512);
-    for (unsigned n = 0; n < 128; n++) {
+    memset(buffer, 0, FAT_SUPPORTED_SECTOR_SIZE);
+    for (unsigned n = 0; n < AFATFS_ASCII_CODEPOINT_COUNT; n++) {
         buffer[n * 2] = (uint8_t)afatfs_apiUpper(n);
     }
     buffer[256] = buffer[257] = 0xFF;
@@ -11094,8 +11474,8 @@ static void afatfs_formatVolumeSector(afatfsRequest_t *request, uint32_t relativ
     uint32_t count = request->value[4];
     bool exfat = options->type == FAT_FILESYSTEM_TYPE_EXFAT;
     bool fat32 = options->type == FAT_FILESYSTEM_TYPE_FAT32;
-    memset(buffer, 0, 512);
-    if ((exfat && relative < 24) || relative == 0 || (fat32 && relative == 6)) {
+    memset(buffer, 0, FAT_SUPPORTED_SECTOR_SIZE);
+    if ((exfat && relative < AFATFS_EXFAT_BOOT_RESERVED_SECTORS) || relative == 0 || (fat32 && relative == 6)) {
         uint32_t boot = exfat ? relative % 12 : 0;
         if (boot == 0) {
             fatVolumeID_t *volume = (fatVolumeID_t *)buffer;
@@ -11121,11 +11501,11 @@ static void afatfs_formatVolumeSector(afatfsRequest_t *request, uint32_t relativ
                 volume->exFat.driveSelect = 0x80;
                 volume->exFat.percentInUse = (uint8_t)((uint64_t)request->value[11] * 100 / count);
             } else {
-                volume->fat.bytesPerSector = 512;
+                volume->fat.bytesPerSector = FAT_SUPPORTED_SECTOR_SIZE;
                 volume->fat.sectorsPerCluster = (uint8_t)spc;
                 volume->fat.reservedSectorCount = fat32 ? 32 : 1;
                 volume->fat.numFATs = 2;
-                volume->fat.rootEntryCount = fat32 ? 0 : 512;
+                volume->fat.rootEntryCount = fat32 ? 0 : AFATFS_FORMAT_FAT16_ROOT_ENTRIES;
                 volume->fat.media = 0xF8;
                 volume->fat.hiddenSectors = options->startSector;
                 volume->fat.sectorsPerTrack = 32;
@@ -11158,10 +11538,10 @@ static void afatfs_formatVolumeSector(afatfsRequest_t *request, uint32_t relativ
             }
             buffer[510] = 0x55;
             buffer[511] = 0xAA;
-        } else if (boot <= 8) {
+        } else if (boot <= AFATFS_EXFAT_EXTENDED_BOOT_LAST_SECTOR) {
             afatfs_formatPut32(buffer + 508, 0xAA550000);
-        } else if (boot == 11) {
-            for (unsigned n = 0; n < 512; n += 4) {
+        } else if (boot == AFATFS_EXFAT_BOOT_CHECKSUM_SECTOR) {
+            for (unsigned n = 0; n < FAT_SUPPORTED_SECTOR_SIZE; n += 4) {
                 afatfs_formatPut32(buffer + n, request->value[9]);
             }
         }
@@ -11178,8 +11558,8 @@ static void afatfs_formatVolumeSector(afatfsRequest_t *request, uint32_t relativ
     uint32_t fatStart = exfat ? 24 : fat32 ? 32 : 1;
     if (relative >= fatStart && relative - fatStart < fatSectors * (exfat ? 1U : 2U)) {
         uint32_t width = options->type == FAT_FILESYSTEM_TYPE_FAT16 ? 2 : 4;
-        uint32_t base = (relative - fatStart) % fatSectors * (512 / width);
-        for (unsigned n = 0; n < 512 / width; n++) {
+        uint32_t base = (relative - fatStart) % fatSectors * (FAT_SUPPORTED_SECTOR_SIZE / width);
+        for (unsigned n = 0; n < FAT_SUPPORTED_SECTOR_SIZE / width; n++) {
             uint32_t cluster = base + n;
             uint32_t value = 0;
             if (cluster == 0) {
@@ -11205,8 +11585,8 @@ static void afatfs_formatVolumeSector(afatfsRequest_t *request, uint32_t relativ
     }
     uint32_t dataSector = relative - heap;
     if (dataSector < request->value[5] * spc) {
-        uint32_t byteBase = dataSector * 512;
-        for (unsigned n = 0; n < 512; n++) {
+        uint32_t byteBase = dataSector * FAT_SUPPORTED_SECTOR_SIZE;
+        for (unsigned n = 0; n < FAT_SUPPORTED_SECTOR_SIZE; n++) {
             uint64_t bit = (uint64_t)(byteBase + n) * 8;
             for (unsigned b = 0; b < 8; b++) {
                 if (bit + b < request->value[11] || bit + b >= count) {
@@ -11224,7 +11604,7 @@ static void afatfs_formatVolumeSector(afatfsRequest_t *request, uint32_t relativ
         bitmap->dataSize = ((uint64_t)count + 7) / 8;
         upcase->type = EXFAT_DIR_UPCASE;
         upcase->firstCluster = request->value[6];
-        upcase->dataSize = 262;
+        upcase->dataSize = AFATFS_FORMAT_EXFAT_UPCASE_BYTES;
         upcase->tableChecksum = request->value[10];
     }
 }
@@ -11243,7 +11623,7 @@ static void afatfs_formatVolumeSector(afatfsRequest_t *request, uint32_t relativ
 static void afatfs_formatPartitionSector(afatfsRequest_t *request, uint32_t sector, uint8_t *buffer)
 {
     const afatfsPartitionOptions_t *options = (const afatfsPartitionOptions_t *)request->output;
-    memset(buffer, 0, 512);
+    memset(buffer, 0, FAT_SUPPORTED_SECTOR_SIZE);
     if (!sector) {
         mbrPartitionEntry_t *entries = (mbrPartitionEntry_t *)(buffer + 446);
         if (options->gpt) {
@@ -11253,7 +11633,7 @@ static void afatfs_formatPartitionSector(afatfsRequest_t *request, uint32_t sect
             entries[0].chsBegin[1] = 2;
             memset(entries[0].chsEnd, 0xFF, 3);
         } else {
-            for (unsigned n = 0; n < 4; n++) {
+            for (unsigned n = 0; n < MBR_PRIMARY_PARTITION_COUNT; n++) {
                 if (options->length[n]) {
                     entries[n].type = options->type[n];
                     entries[n].lbaBegin = options->start[n];
@@ -11274,23 +11654,23 @@ static void afatfs_formatPartitionSector(afatfsRequest_t *request, uint32_t sect
     if (sector == 1 || sector == options->sectorCount - 1) {
         memcpy(buffer, "EFI PART", 8);
         afatfs_formatPut32(buffer + 8, 0x10000);
-        afatfs_formatPut32(buffer + 12, 92);
+        afatfs_formatPut32(buffer + 12, AFATFS_GPT_MIN_HEADER_SIZE);
         afatfs_formatPut32(buffer + 24, sector);
         afatfs_formatPut32(buffer + 32, sector == 1 ? options->sectorCount - 1 : 1);
         afatfs_formatPut32(buffer + 40, 34);
         afatfs_formatPut32(buffer + 48, options->sectorCount - 34);
         memcpy(buffer + 56, options->diskGuid, 16);
         afatfs_formatPut32(buffer + 72, sector == 1 ? 2 : options->sectorCount - 33);
-        afatfs_formatPut32(buffer + 80, 128);
-        afatfs_formatPut32(buffer + 84, 128);
+        afatfs_formatPut32(buffer + 80, AFATFS_FORMAT_GPT_ENTRY_COUNT);
+        afatfs_formatPut32(buffer + 84, AFATFS_GPT_MIN_ENTRY_SIZE);
         afatfs_formatPut32(buffer + 88, request->value[9]);
-        afatfs_formatPut32(buffer + 16, ~afatfs_crc32Update(UINT32_MAX, buffer, 92));
+        afatfs_formatPut32(buffer + 16, ~afatfs_crc32Update(UINT32_MAX, buffer, AFATFS_GPT_MIN_HEADER_SIZE));
     } else if (sector == 2 || sector == options->sectorCount - 33) {
         static const uint8_t basic[16] = {
             0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7};
-        for (unsigned n = 0; n < 4; n++) {
+        for (unsigned n = 0; n < MBR_PRIMARY_PARTITION_COUNT; n++) {
             if (options->length[n]) {
-                uint8_t *entry = buffer + n * 128;
+                uint8_t *entry = buffer + n * AFATFS_GPT_MIN_ENTRY_SIZE;
                 memcpy(entry, basic, 16);
                 memcpy(entry + 16, options->diskGuid, 16);
                 entry[31] ^= (uint8_t)(n + 1);
@@ -11350,8 +11730,8 @@ static void afatfs_apiFormat(afatfsRequest_t *request)
                     request->value[9] = UINT32_MAX;
                 }
                 afatfs_formatPartitionSector(request, 2 + request->value[13], buffer);
-                request->value[9] = afatfs_crc32Update(request->value[9], buffer, 512);
-                if (++request->value[13] < 32) {
+                request->value[9] = afatfs_crc32Update(request->value[9], buffer, FAT_SUPPORTED_SECTOR_SIZE);
+                if (++request->value[13] < AFATFS_FORMAT_GPT_ARRAY_SECTORS) {
                     return;
                 }
                 request->value[9] = ~request->value[9];
@@ -11361,12 +11741,12 @@ static void afatfs_apiFormat(afatfsRequest_t *request)
 #endif
         } else if (request->value[12] == FAT_FILESYSTEM_TYPE_EXFAT) {
             afatfs_formatUpcase(buffer);
-            for (unsigned n = 0; n < 262; n++) {
+            for (unsigned n = 0; n < AFATFS_FORMAT_EXFAT_UPCASE_BYTES; n++) {
                 request->value[10] = (request->value[10] >> 1 | request->value[10] << 31) + buffer[n];
             }
-            for (unsigned page = 0; page < 11; page++) {
+            for (unsigned page = 0; page < AFATFS_EXFAT_BOOT_CHECKSUM_SECTOR; page++) {
                 afatfs_formatVolumeSector(request, page, buffer);
-                for (unsigned n = 0; n < 512; n++) {
+                for (unsigned n = 0; n < FAT_SUPPORTED_SECTOR_SIZE; n++) {
                     if (page || (n != 106 && n != 107 && n != 112)) {
                         request->value[9] = (request->value[9] >> 1 | request->value[9] << 31) + buffer[n];
                     }
@@ -11399,7 +11779,7 @@ static void afatfs_apiFormat(afatfsRequest_t *request)
         while (!options->gpt && request->value[8] > 0 && request->value[8] < last) {
             uint32_t probe = request->value[8] == 1 ? 1 : options->sectorCount - 1;
             bool occupied = request->value[8] == 2 && options->sectorCount == 2;
-            for (unsigned n = 0; n < 4; n++) {
+            for (unsigned n = 0; n < MBR_PRIMARY_PARTITION_COUNT; n++) {
                 occupied |= options->length[n] && probe >= options->start[n] &&
                     (uint64_t)probe < (uint64_t)options->start[n] + options->length[n];
             }
@@ -11510,7 +11890,7 @@ static AFATFS_INLINE bool afatfs_lfnFileHasPendingWork(afatfsFilePtr_t file)
 /* VFAT support uses the original CWD walker, cache and per-file operation union.
  * Only the requested name lives in the operation workspace; sectors are streamed.
  * See Microsoft FAT specification, section 7 (ordinals, checksum and padding). */
-static const uint8_t afatfs_lfnOffsets[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+static const uint8_t afatfs_lfnOffsets[FAT_LFN_UNITS_PER_ENTRY] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
 
 /**
  * @brief Fold a supported VFAT name character for case-insensitive comparison.
@@ -11534,12 +11914,14 @@ static unsigned afatfs_lfnUpper(unsigned character)
 static bool afatfs_lfnValidName(const char *name)
 {
     size_t length = strlen(name);
-    if (!length || length > 255 || !strcmp(name, "..") || name[length - 1] == '.' || name[length - 1] == ' ') {
+    if (!length || length > FAT_LONG_NAME_MAX_UNITS || !strcmp(name, "..") || name[length - 1] == '.' ||
+        name[length - 1] == ' ') {
         return false;
     }
     for (size_t index = 0; index < length; index++) {
         unsigned character = (uint8_t)name[index];
-        if (character < 32 || character >= 127 || strchr("\"*/:<>?\\|", character)) {
+        if (character < AFATFS_ASCII_FIRST_PRINTABLE || character >= AFATFS_ASCII_DELETE ||
+            strchr("\"*/:<>?\\|", character)) {
             return false;
         }
     }
@@ -11575,17 +11957,17 @@ static void afatfs_lfnConsume(afatfsLongNameState_t *state, const uint8_t *entry
     unsigned ordinal = entry[0] & 0x1F;
     if (entry[0] & FAT_LONG_FILENAME_ENTRY) {
         memset(state, 0, sizeof(*state));
-        if (!ordinal || ordinal > 20) {
+        if (!ordinal || ordinal > FAT_LFN_MAX_ENTRIES) {
             return;
         }
-        unsigned length = ordinal * 13;
-        for (unsigned index = 0; index < 13; index++) {
+        unsigned length = ordinal * FAT_LFN_UNITS_PER_ENTRY;
+        for (unsigned index = 0; index < FAT_LFN_UNITS_PER_ENTRY; index++) {
             if (!afatfs_lfnUnit(entry, index)) {
-                length = (ordinal - 1) * 13 + index;
+                length = (ordinal - 1) * FAT_LFN_UNITS_PER_ENTRY + index;
                 break;
             }
         }
-        if (!length || length > 255 || length <= (ordinal - 1) * 13) {
+        if (!length || length > FAT_LONG_NAME_MAX_UNITS || length <= (ordinal - 1) * FAT_LFN_UNITS_PER_ENTRY) {
             return;
         }
         state->remaining = (uint8_t)ordinal;
@@ -11603,8 +11985,8 @@ static void afatfs_lfnConsume(afatfsLongNameState_t *state, const uint8_t *entry
         memset(state, 0, sizeof(*state));
         return;
     }
-    for (unsigned index = 0; index < 13; index++) {
-        unsigned position = (ordinal - 1) * 13 + index;
+    for (unsigned index = 0; index < FAT_LFN_UNITS_PER_ENTRY; index++) {
+        unsigned position = (ordinal - 1) * FAT_LFN_UNITS_PER_ENTRY + index;
         uint16_t character = afatfs_lfnUnit(entry, index);
         if (position >= state->length) {
             if (character != (position == state->length ? 0 : 0xFFFF)) {
@@ -11616,7 +11998,8 @@ static void afatfs_lfnConsume(afatfsLongNameState_t *state, const uint8_t *entry
                 memset(state, 0, sizeof(*state));
                 return;
             }
-            if (character < 32 || character >= 127 || strchr("\"*/:<>?\\|", character)) {
+            if (character < AFATFS_ASCII_FIRST_PRINTABLE || character >= AFATFS_ASCII_DELETE ||
+                strchr("\"*/:<>?\\|", character)) {
                 state->ascii = false;
                 state->matched = false;
             }
@@ -11624,7 +12007,7 @@ static void afatfs_lfnConsume(afatfsLongNameState_t *state, const uint8_t *entry
                 state->matched = false;
             }
             if (output) {
-                output[position] = character < 128 ? (char)character : '?';
+                output[position] = character < AFATFS_ASCII_CODEPOINT_COUNT ? (char)character : '?';
             }
         }
     }
@@ -11667,7 +12050,8 @@ static bool afatfs_lfnShortName(const char *name, uint8_t *output)
             }
             dotted = true;
         } else {
-            if (character <= 32 || character >= 127 || strchr("\"*+,/:;<=>?[\\]|", character)) {
+            if (character <= AFATFS_ASCII_FIRST_PRINTABLE || character >= AFATFS_ASCII_DELETE ||
+                strchr("\"*+,/:;<=>?[\\]|", character)) {
                 return false;
             }
             if (dotted) {
@@ -11721,7 +12105,7 @@ static void afatfs_lfnAlias(afatfsCreateFile_t *state)
     }
     if (extension) {
         written = 8;
-        for (extension++; *extension && written < 11; extension++) {
+        for (extension++; *extension && written < FAT_FILENAME_LENGTH; extension++) {
             unsigned character = (uint8_t)*extension;
             if (character != ' ' && character != '.') {
                 state->shortName[written++] = (uint8_t)(strchr("+,;=[]", character) ? '_' : afatfs_lfnUpper(character));
@@ -11765,14 +12149,14 @@ static afatfsOperationStatus_e afatfs_lfnEntry(afatfsFilePtr_t file, unsigned in
     uint32_t cluster = file->lfnCluster;
     uint32_t sector;
     if (!cluster) {
-        if (offset / AFATFS_SECTOR_SIZE >= afatfs.rootDirectorySectors) {
+        if (offset / FAT_SUPPORTED_SECTOR_SIZE >= afatfs.rootDirectorySectors) {
             if (index == (unsigned)file->lfnEntryCount + 1) {
                 *entry = NULL;
                 return AFATFS_OPERATION_SUCCESS;
             }
             return AFATFS_OPERATION_FAILURE;
         }
-        sector = afatfs.fatStartSector + AFATFS_NUM_FATS * afatfs.fatSectors + offset / AFATFS_SECTOR_SIZE;
+        sector = afatfs.fatStartSector + AFATFS_NUM_FATS * afatfs.fatSectors + offset / FAT_SUPPORTED_SECTOR_SIZE;
     } else {
         while (offset >= afatfs_clusterSize()) {
             uint32_t next;
@@ -11790,13 +12174,13 @@ static afatfsOperationStatus_e afatfs_lfnEntry(afatfsFilePtr_t file, unsigned in
             cluster = next;
             offset -= afatfs_clusterSize();
         }
-        sector = afatfs_fileClusterToPhysical(cluster, offset / AFATFS_SECTOR_SIZE);
+        sector = afatfs_fileClusterToPhysical(cluster, offset / FAT_SUPPORTED_SECTOR_SIZE);
     }
     uint8_t *buffer;
     afatfsOperationStatus_e status = afatfs_cacheSector(
         sector, &buffer, AFATFS_CACHE_READ | (writing ? AFATFS_CACHE_WRITE | AFATFS_CACHE_METADATA : 0), 0);
     if (status == AFATFS_OPERATION_SUCCESS) {
-        *entry = buffer + offset % AFATFS_SECTOR_SIZE;
+        *entry = buffer + offset % FAT_SUPPORTED_SECTOR_SIZE;
     }
     return status;
 }
@@ -11818,8 +12202,8 @@ static void afatfs_lfnWrite(uint8_t *entry, const char *name, unsigned ordinal, 
     entry[0] = (uint8_t)(ordinal | (ordinal == count ? FAT_LONG_FILENAME_ENTRY : 0));
     entry[11] = FAT_FILE_ATTRIBUTE_LONGNAME;
     entry[13] = checksum;
-    for (unsigned index = 0; index < 13; index++) {
-        unsigned position = (ordinal - 1) * 13 + index;
+    for (unsigned index = 0; index < FAT_LFN_UNITS_PER_ENTRY; index++) {
+        unsigned position = (ordinal - 1) * FAT_LFN_UNITS_PER_ENTRY + index;
         uint16_t character = position < length ? (uint8_t)name[position] : position == length ? 0 : 0xFFFF;
         entry[afatfs_lfnOffsets[index]] = (uint8_t)character;
         entry[afatfs_lfnOffsets[index] + 1] = (uint8_t)(character >> 8);
@@ -11890,13 +12274,13 @@ static afatfsOperationStatus_e afatfs_lfnFileName(afatfsFilePtr_t file, afatfsFi
             file->lfnProgress = 0;
             return AFATFS_OPERATION_FAILURE;
         }
-        for (unsigned index = 0; index < 13; index++) {
-            unsigned position = (ordinal - 1) * 13 + index;
+        for (unsigned index = 0; index < FAT_LFN_UNITS_PER_ENTRY; index++) {
+            unsigned position = (ordinal - 1) * FAT_LFN_UNITS_PER_ENTRY + index;
             uint16_t character = afatfs_lfnUnit(entry, index);
-            if (position >= 256 || character == 0xFFFF) {
+            if (position >= FAT_LONG_FILENAME_LENGTH || character == 0xFFFF) {
                 continue;
             }
-            if (character >= 128) {
+            if (character >= AFATFS_ASCII_CODEPOINT_COUNT) {
                 // This chain was ASCII when opened; metadata changed or a read was corrupted.
                 file->lfnOutput = NULL;
                 file->lfnProgress = 0;
@@ -11905,8 +12289,8 @@ static afatfsOperationStatus_e afatfs_lfnFileName(afatfsFilePtr_t file, afatfsFi
             info->name[position] = (char)character;
         }
         if (!file->lfnProgress) {
-            unsigned end = ordinal * 13;
-            info->name[end < 256 ? end : 255] = 0;
+            unsigned end = ordinal * FAT_LFN_UNITS_PER_ENTRY;
+            info->name[end < FAT_LONG_FILENAME_LENGTH ? end : FAT_LONG_NAME_MAX_UNITS] = 0;
         }
         file->lfnProgress++;
     }
@@ -11931,7 +12315,7 @@ static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file)
     const char *name = (const char *)state->fileName;
     fatDirectoryEntry_t *entry;
     afatfsOperationStatus_e status;
-    for (unsigned budget = 0; budget < 32; budget++) {
+    for (unsigned budget = 0; budget < AFATFS_LFN_CREATE_POLL_BUDGET; budget++) {
         switch (state->phase) {
             case AFATFS_CREATEFILE_PHASE_INITIAL:
                 if (afatfs_findFirstCWD(&afatfs.currentDirectory, &file->directoryEntryPos, file) !=
@@ -11958,11 +12342,12 @@ static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file)
                         state->phase = AFATFS_CREATEFILE_PHASE_CREATE_NEW_FILE;
                         break;
                     }
-                    file->lfnEntryCount = state->location.aliasNumber ? (uint8_t)((strlen(name) + 12) / 13) : 0;
+                    file->lfnEntryCount =
+                        state->location.aliasNumber ? (uint8_t)((strlen(name) + 12) / FAT_LFN_UNITS_PER_ENTRY) : 0;
                     file->lfnAscii = true;
                     for (unsigned index = 0; name[index]; index++) {
                         if (name[index] >= 'a' && name[index] <= 'z') {
-                            file->lfnEntryCount = (uint8_t)((strlen(name) + 12) / 13);
+                            file->lfnEntryCount = (uint8_t)((strlen(name) + 12) / FAT_LFN_UNITS_PER_ENTRY);
                         }
                     }
                     state->location.orphanSector = 0;
@@ -11982,7 +12367,7 @@ static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file)
                     }
                     char candidate[13];
                     unsigned written = 0;
-                    for (unsigned index = 0; index < 11; index++) {
+                    for (unsigned index = 0; index < FAT_FILENAME_LENGTH; index++) {
                         if (index == 8 && state->shortName[index] != ' ') {
                             candidate[written++] = '.';
                         }
@@ -12011,7 +12396,7 @@ static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file)
                     }
 #endif
                     if (!finding) {
-                        if (++state->location.aliasNumber > 999999) {
+                        if (++state->location.aliasNumber > AFATFS_LFN_MAX_ALIAS_NUMBER) {
                             file->error = AFATFS_ERROR_NO_SPACE;
                             return AFATFS_OPERATION_FAILURE;
                         }
@@ -12187,6 +12572,9 @@ static AFATFS_INLINE void afatfs_exfatFinishTruncate(afatfsFilePtr_t file, uint3
     file->validDataLength = MIN(file->validDataLength, targetSize);
     file->committedDataLength = file->validDataLength;
     file->dataDirty = false;
+    // Partial truncation can traverse an existing, underestimated chain.
+    // Only an empty result establishes exactness without retaining more state.
+    file->exfatAllocationExact = targetSize == 0;
     if (!targetSize) {
         file->exfatNoFatChain = false;
     }
@@ -12233,7 +12621,7 @@ static AFATFS_INLINE bool afatfs_exfatProtectivePartition(uint8_t partitionType)
  */
 static AFATFS_INLINE bool afatfs_exfatSelectGPT(const mbrPartitionEntry_t *entry)
 {
-    if (entry->lbaBegin != 1 || entry->numSectors < 67) {
+    if (entry->lbaBegin != 1 || entry->numSectors < AFATFS_GPT_MIN_BACKUP_HEADER_SECTOR) {
         return false;
     }
     afatfs.gpt.headerSector = 1;
@@ -12291,7 +12679,8 @@ static AFATFS_INLINE bool afatfs_exfatParseVolumeID(const uint8_t *sector)
         return false;
     }
 
-    if (volume->exFat.bytesPerSectorShift != 9 || volume->exFat.sectorsPerClusterShift > 16) {
+    if (volume->exFat.bytesPerSectorShift != AFATFS_EXFAT_SECTOR_SIZE_SHIFT ||
+        volume->exFat.sectorsPerClusterShift > AFATFS_EXFAT_MAX_CLUSTER_SHIFT) {
         return false; // Bytes per sector must be equal to the physical sector size
     }
 
@@ -12300,14 +12689,16 @@ static AFATFS_INLINE bool afatfs_exfatParseVolumeID(const uint8_t *sector)
         (uint64_t)volume->exFat.clusterHeapOffset + (uint64_t)volume->exFat.clusterCount * afatfs.sectorsPerCluster;
     if (volume->exFat.clusterCount == 0 || volume->exFat.clusterCount > 0xFFFFFFF5 ||
         volume->exFat.rootDirectoryCluster < 2 ||
-        volume->exFat.rootDirectoryCluster - 2 >= volume->exFat.clusterCount || volume->exFat.fatOffset < 24 ||
-        (uint64_t)volume->exFat.fatLength * AFATFS_SECTOR_SIZE < ((uint64_t)volume->exFat.clusterCount + 2) * 4 ||
+        volume->exFat.rootDirectoryCluster - 2 >= volume->exFat.clusterCount ||
+        volume->exFat.fatOffset < AFATFS_EXFAT_BOOT_RESERVED_SECTORS ||
+        (uint64_t)volume->exFat.fatLength * FAT_SUPPORTED_SECTOR_SIZE <
+            ((uint64_t)volume->exFat.clusterCount + 2) * 4 ||
         (uint64_t)volume->exFat.fatOffset + volume->exFat.fatLength > volume->exFat.clusterHeapOffset ||
         heapEnd > volume->exFat.volumeLength || volume->exFat.volumeLength > afatfs.partitionSectors ||
         volume->exFat.volumeLength > UINT32_MAX - (uint64_t)afatfs.partitionStartSector) {
         return false; // The storage backend and public API currently use 32-bit addresses.
     }
-    afatfs.byteInClusterMask = AFATFS_SECTOR_SIZE * afatfs.sectorsPerCluster - 1;
+    afatfs.byteInClusterMask = FAT_SUPPORTED_SECTOR_SIZE * afatfs.sectorsPerCluster - 1;
 
     afatfs.fileSystemType = FAT_FILESYSTEM_TYPE_EXFAT;
     if (afatfs.partitionType == AFATFS_PARTITION_EXFAT_READ_ONLY) {
@@ -12402,7 +12793,7 @@ static AFATFS_INLINE afatfsOperationStatus_e afatfs_exfatSaveDirectoryEntry(
     afatfsFilePtr_t file, afatfsSaveDirectoryEntryMode_e mode)
 {
     afatfsOperationStatus_e result;
-    if (file->exfatEntryCount < 3) {
+    if (file->exfatEntryCount < AFATFS_EXFAT_MIN_FILE_ENTRIES) {
         return AFATFS_OPERATION_FAILURE;
     }
     if (file->exfatWriteIndex == 0) {
@@ -12568,8 +12959,8 @@ static bool afatfs_gptHeader(const uint8_t *sector)
     afatfsGpt_t *gptState = &afatfs.gpt;
     uint32_t size = afatfs_gptGet32(sector + 12);
     uint32_t zero = 0;
-    if (memcmp(sector, "EFI PART", 8) || afatfs_gptGet32(sector + 8) != 0x10000 || size < 92 ||
-        size > AFATFS_SECTOR_SIZE || afatfs_gptGet32(sector + 20)) {
+    if (memcmp(sector, "EFI PART", 8) || afatfs_gptGet32(sector + 8) != 0x10000 || size < AFATFS_GPT_MIN_HEADER_SIZE ||
+        size > FAT_SUPPORTED_SECTOR_SIZE || afatfs_gptGet32(sector + 20)) {
         return false;
     }
     uint32_t crc = afatfs_crc32Update(UINT32_MAX, sector, 16);
@@ -12580,7 +12971,7 @@ static bool afatfs_gptHeader(const uint8_t *sector)
     }
     if (!gptState->backupKnown) {
         uint64_t backup = afatfs_gptGet64(sector + 32);
-        if (backup < 67 || backup > UINT32_MAX) {
+        if (backup < AFATFS_GPT_MIN_BACKUP_HEADER_SECTOR || backup > UINT32_MAX) {
             return false;
         }
         gptState->lastSector = (uint32_t)backup;
@@ -12597,11 +12988,11 @@ static bool afatfs_gptHeader(const uint8_t *sector)
     uint32_t count = afatfs_gptGet32(sector + 80);
     uint32_t entrySize = afatfs_gptGet32(sector + 84);
     uint64_t bytes = (uint64_t)count * entrySize;
-    uint64_t sectors = (bytes + 511) / 512;
+    uint64_t sectors = (bytes + 511) / FAT_SUPPORTED_SECTOR_SIZE;
     uint64_t reservedSectors = MAX(UINT64_C(32), sectors);
-    if (!count || entrySize < 128 || !isPowerOfTwo(entrySize) || bytes > UINT32_MAX || table < 2 ||
-        table > UINT32_MAX || first < 2 + reservedSectors || first > last || last >= gptState->lastSector ||
-        last + reservedSectors >= gptState->lastSector ||
+    if (!count || entrySize < AFATFS_GPT_MIN_ENTRY_SIZE || !isPowerOfTwo(entrySize) || bytes > UINT32_MAX ||
+        table < 2 || table > UINT32_MAX || first < 2 + reservedSectors || first > last ||
+        last >= gptState->lastSector || last + reservedSectors >= gptState->lastSector ||
         (gptState->headerSector == 1 ? table + reservedSectors > first
                                      : table <= last || table + sectors > gptState->lastSector)) {
         return false;
@@ -12644,7 +13035,7 @@ static afatfsOperationStatus_e afatfs_gptContinue(void)
         0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7};
     afatfsGpt_t *gptState = &afatfs.gpt;
     uint8_t *sector;
-    uint32_t lba = gptState->tableSector + gptState->offset / AFATFS_SECTOR_SIZE;
+    uint32_t lba = gptState->tableSector + gptState->offset / FAT_SUPPORTED_SECTOR_SIZE;
     if (afatfs.initPhase == AFATFS_INITIALIZATION_READ_GPT_HEADER) {
         lba = gptState->headerSector;
     } else if (afatfs.initPhase == AFATFS_INITIALIZATION_READ_GPT_VOLUME) {
@@ -12662,8 +13053,8 @@ static afatfsOperationStatus_e afatfs_gptContinue(void)
             afatfs.initPhase = AFATFS_INITIALIZATION_READ_GPT_ARRAY;
             break;
         case AFATFS_INITIALIZATION_READ_GPT_ARRAY: {
-            unsigned length = MIN(AFATFS_SECTOR_SIZE, gptState->tableBytes - gptState->offset);
-            for (unsigned n = 0; n < length; n += 128) {
+            unsigned length = MIN(FAT_SUPPORTED_SECTOR_SIZE, gptState->tableBytes - gptState->offset);
+            for (unsigned n = 0; n < length; n += AFATFS_GPT_MIN_ENTRY_SIZE) {
                 if ((gptState->offset + n) % gptState->entrySize || !afatfs_gptUsedEntry(sector + n)) {
                     continue;
                 }
@@ -12686,7 +13077,7 @@ static afatfsOperationStatus_e afatfs_gptContinue(void)
             break;
         }
         case AFATFS_INITIALIZATION_READ_GPT_ENTRY: {
-            const uint8_t *entry = sector + gptState->offset % AFATFS_SECTOR_SIZE;
+            const uint8_t *entry = sector + gptState->offset % FAT_SUPPORTED_SECTOR_SIZE;
             gptState->selectedOffset = gptState->offset;
             gptState->offset += gptState->entrySize;
             if (!memcmp(entry, basicData, sizeof(basicData)) && !(entry[48] & 2)) {
@@ -12712,7 +13103,7 @@ static afatfsOperationStatus_e afatfs_gptContinue(void)
             }
             break;
         case AFATFS_INITIALIZATION_CHECK_GPT_OVERLAP: {
-            const uint8_t *entry = sector + gptState->offset % AFATFS_SECTOR_SIZE;
+            const uint8_t *entry = sector + gptState->offset % FAT_SUPPORTED_SECTOR_SIZE;
             if (gptState->offset != gptState->selectedOffset && afatfs_gptUsedEntry(entry) &&
                 afatfs_gptGet64(entry + 32) < (uint64_t)afatfs.partitionStartSector + afatfs.partitionSectors &&
                 afatfs_gptGet64(entry + 40) >= afatfs.partitionStartSector) {
@@ -12781,8 +13172,8 @@ static afatfsOperationStatus_e afatfs_exfatStreamSector(uint32_t firstCluster, u
         return AFATFS_OPERATION_FAILURE;
     }
     return afatfs_cacheSector(
-        afatfs_fileClusterToPhysical(*cursorCluster, (offset % afatfs_clusterSize()) / AFATFS_SECTOR_SIZE), sector,
-        flags, 0);
+        afatfs_fileClusterToPhysical(*cursorCluster, (offset % afatfs_clusterSize()) / FAT_SUPPORTED_SECTOR_SIZE),
+        sector, flags, 0);
 }
 
 /**
@@ -12813,13 +13204,13 @@ static afatfsOperationStatus_e afatfs_exfatBitmap(uint32_t cluster, bool write, 
     }
     uint8_t mask = 1U << (bit & 7);
     if (value) {
-        *value = (sector[offset % AFATFS_SECTOR_SIZE] & mask) != 0;
+        *value = (sector[offset % FAT_SUPPORTED_SECTOR_SIZE] & mask) != 0;
     }
     if (write) {
         if (allocated) {
-            sector[offset % AFATFS_SECTOR_SIZE] |= mask;
+            sector[offset % FAT_SUPPORTED_SECTOR_SIZE] |= mask;
         } else {
-            sector[offset % AFATFS_SECTOR_SIZE] &= (uint8_t)~mask;
+            sector[offset % FAT_SUPPORTED_SECTOR_SIZE] &= (uint8_t)~mask;
         }
     }
     return AFATFS_OPERATION_SUCCESS;
@@ -12869,7 +13260,7 @@ static int afatfs_exfatLoadEntrySet(afatfsFilePtr_t file, const char *name)
     if (primary->checksum !=
             exFat_entrySetChecksum(file->exfatEntries, file->exfatEntryCount * FAT_DIRECTORY_ENTRY_SIZE) ||
         stream->type != EXFAT_DIR_STREAM || stream->nameLength != nameLength ||
-        file->exfatEntryCount < 2 + (nameLength + 14) / 15) {
+        file->exfatEntryCount < 2 + (nameLength + 14) / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY) {
         return 0;
     }
     uint16_t hash = 0;
@@ -12882,19 +13273,20 @@ static int afatfs_exfatLoadEntrySet(afatfsFilePtr_t file, const char *name)
         return 0;
     }
     for (unsigned n = 0; n < nameLength; n++) {
-        uint8_t *entry = file->exfatEntries + (2 + n / 15) * FAT_DIRECTORY_ENTRY_SIZE;
-        uint16_t ch = entry[2 + (n % 15) * 2] | ((uint16_t)entry[3 + (n % 15) * 2] << 8);
+        uint8_t *entry = file->exfatEntries + (2 + n / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY) * FAT_DIRECTORY_ENTRY_SIZE;
+        uint16_t ch = entry[2 + (n % AFATFS_EXFAT_NAME_UNITS_PER_ENTRY) * 2] |
+            ((uint16_t)entry[3 + (n % AFATFS_EXFAT_NAME_UNITS_PER_ENTRY) * 2] << 8);
         if (entry[0] != EXFAT_DIR_FILENAME) {
             return 0;
         }
-        if (ch >= 128) {
+        if (ch >= AFATFS_ASCII_CODEPOINT_COUNT) {
             return -1; // Avoid creating an ASCII alias of an unsupported Unicode name.
         }
         if (afatfs.upcaseAscii[ch] != afatfs.upcaseAscii[(uint8_t)name[n]]) {
             return 0;
         }
     }
-    for (unsigned n = 2 + (nameLength + 14) / 15; n < file->exfatEntryCount; n++) {
+    for (unsigned n = 2 + (nameLength + 14) / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY; n < file->exfatEntryCount; n++) {
         if ((file->exfatEntries[n * FAT_DIRECTORY_ENTRY_SIZE] & 0xE0) != 0xE0) {
             return -1;
         }
@@ -12917,6 +13309,7 @@ static int afatfs_exfatLoadEntrySet(afatfsFilePtr_t file, const char *name)
     file->committedDataLength = file->validDataLength;
     file->physicalSize = roundUpTo(file->logicalSize, afatfs_clusterSize());
     file->exfatNoFatChain = (stream->flags & 2) != 0;
+    file->exfatAllocationExact = file->exfatNoFatChain || !file->firstCluster;
     if (file->exfatNoFatChain &&
         (!file->physicalSize ||
             (uint64_t)file->firstCluster + file->physicalSize / afatfs_clusterSize() >
@@ -12963,7 +13356,7 @@ static afatfsOperationStatus_e afatfs_createExFatContinue(afatfsFilePtr_t file)
                     createState->location.exfat.entriesRead = 0;
                     createState->directoryEnd = false;
                     createState->location.exfat.entryCount =
-                        (uint8_t)(2 + (strlen((char *)createState->fileName) + 14) / 15 +
+                        (uint8_t)(2 + (strlen((char *)createState->fileName) + 14) / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY +
                             createState->location.exfat.extraEntryCount);
                     if (createState->location.exfat.entryCount > AFATFS_EXFAT_MAX_ENTRIES) {
                         file->error = AFATFS_ERROR_UNSUPPORTED;
@@ -12978,7 +13371,9 @@ static afatfsOperationStatus_e afatfs_createExFatContinue(afatfsFilePtr_t file)
                         goto failure;
                     }
                     createState->location.exfat.entriesRead = 0;
-                    file->exfatEntryCount = count <= AFATFS_EXFAT_MAX_ENTRIES && count >= 3 ? (uint8_t)count : 0;
+                    file->exfatEntryCount = count <= AFATFS_EXFAT_MAX_ENTRIES && count >= AFATFS_EXFAT_MIN_FILE_ENTRIES
+                        ? (uint8_t)count
+                        : 0;
                 }
                 if (file->exfatEntryCount) {
                     unsigned n = createState->location.exfat.entriesRead++;
@@ -13063,12 +13458,14 @@ static afatfsOperationStatus_e afatfs_createExFatContinue(afatfsFilePtr_t file)
                     primary->creationTime = timeStamp & 0xFFFF;
                     stream->type = EXFAT_DIR_STREAM;
                     stream->flags = 1; // New files use FAT chains; existing NoFatChain files are handled on open.
+                    file->exfatAllocationExact = true; // Empty, newly created stream; no hidden allocation.
                     stream->nameLength = (uint8_t)strlen((char *)createState->fileName);
                     uint16_t hash = 0;
                     for (unsigned n = 0; n < stream->nameLength; n++) {
-                        uint8_t *nameEntry = file->exfatEntries + (2 + n / 15) * FAT_DIRECTORY_ENTRY_SIZE;
+                        uint8_t *nameEntry =
+                            file->exfatEntries + (2 + n / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY) * FAT_DIRECTORY_ENTRY_SIZE;
                         nameEntry[0] = EXFAT_DIR_FILENAME;
-                        nameEntry[2 + (n % 15) * 2] = createState->fileName[n];
+                        nameEntry[2 + (n % AFATFS_EXFAT_NAME_UNITS_PER_ENTRY) * 2] = createState->fileName[n];
                         uint16_t upper = afatfs.upcaseAscii[createState->fileName[n]];
                         hash = (uint16_t)(((hash >> 1) | ((uint32_t)hash << 15)) + (upper & 0xFF));
                         hash = (uint16_t)(((hash >> 1) | ((uint32_t)hash << 15)) + (upper >> 8));
@@ -13153,14 +13550,14 @@ static afatfsOperationStatus_e afatfs_exfatMountContinue(void)
     afatfsOperationStatus_e status;
     switch (afatfs.exfatMountPhase) {
         case 0: // Validate all eleven boot sectors and the repeated checksum sector.
-            while (afatfs.initState.exfat.progress.boot.offset < 12) {
+            while (afatfs.initState.exfat.progress.boot.offset < AFATFS_EXFAT_BOOT_REGION_SECTORS) {
                 status = afatfs_cacheSector(afatfs.partitionStartSector + afatfs.initState.exfat.progress.boot.offset,
                     &sector, AFATFS_CACHE_READ | AFATFS_CACHE_DISCARDABLE, 0);
                 if (status != AFATFS_OPERATION_SUCCESS) {
                     return status;
                 }
-                if (afatfs.initState.exfat.progress.boot.offset == 11) {
-                    for (unsigned n = 0; n < AFATFS_SECTOR_SIZE; n += 4) {
+                if (afatfs.initState.exfat.progress.boot.offset == AFATFS_EXFAT_BOOT_CHECKSUM_SECTOR) {
+                    for (unsigned n = 0; n < FAT_SUPPORTED_SECTOR_SIZE; n += 4) {
                         uint32_t checksum = sector[n] | ((uint32_t)sector[n + 1] << 8) |
                             ((uint32_t)sector[n + 2] << 16) | ((uint32_t)sector[n + 3] << 24);
                         if (checksum != afatfs.initState.exfat.progress.boot.checksum) {
@@ -13169,11 +13566,11 @@ static afatfsOperationStatus_e afatfs_exfatMountContinue(void)
                     }
                 } else {
                     if (afatfs.initState.exfat.progress.boot.offset >= 1 &&
-                        afatfs.initState.exfat.progress.boot.offset <= 8 &&
+                        afatfs.initState.exfat.progress.boot.offset <= AFATFS_EXFAT_EXTENDED_BOOT_LAST_SECTOR &&
                         (sector[508] != 0 || sector[509] != 0 || sector[510] != 0x55 || sector[511] != 0xAA)) {
                         return AFATFS_OPERATION_FAILURE;
                     }
-                    for (unsigned n = 0; n < AFATFS_SECTOR_SIZE; n++) {
+                    for (unsigned n = 0; n < FAT_SUPPORTED_SECTOR_SIZE; n++) {
                         if (afatfs.initState.exfat.progress.boot.offset == 0 && (n == 106 || n == 107 || n == 112)) {
                             continue;
                         }
@@ -13212,7 +13609,8 @@ static afatfsOperationStatus_e afatfs_exfatMountContinue(void)
                     afatfsFile_t *fileHandle = &afatfs.openFiles[0];
                     if (type == EXFAT_DIR_FILEDIR) {
                         journal->mount.foundEntries = raw[1] == 2 ? 1 : 0;
-                    } else if (journal->mount.foundEntries && journal->mount.foundEntries < 3) {
+                    } else if (journal->mount.foundEntries &&
+                        journal->mount.foundEntries < AFATFS_EXFAT_MIN_FILE_ENTRIES) {
                         journal->mount.foundEntries++;
                     }
                     if (journal->mount.foundEntries) {
@@ -13249,7 +13647,7 @@ static afatfsOperationStatus_e afatfs_exfatMountContinue(void)
                         afatfs.bitmapLength = (uint32_t)metadata->dataSize;
                     } else {
                         if (afatfs.initState.exfat.upcaseCluster || metadata->dataSize == 0 ||
-                            metadata->dataSize > 131072 || (metadata->dataSize & 1)) {
+                            metadata->dataSize > AFATFS_EXFAT_UPCASE_MAX_BYTES || (metadata->dataSize & 1)) {
                             return AFATFS_OPERATION_FAILURE;
                         }
                         afatfs.initState.exfat.upcaseCluster = metadata->firstCluster;
@@ -13282,7 +13680,7 @@ static afatfsOperationStatus_e afatfs_exfatMountContinue(void)
                 if (status != AFATFS_OPERATION_SUCCESS) {
                     return status;
                 }
-                unsigned n = afatfs.initState.exfat.progress.upcase.offset % AFATFS_SECTOR_SIZE;
+                unsigned n = afatfs.initState.exfat.progress.upcase.offset % FAT_SUPPORTED_SECTOR_SIZE;
                 uint16_t word = sector[n] | ((uint16_t)sector[n + 1] << 8);
                 afatfs.initState.exfat.progress.upcase.checksum =
                     (afatfs.initState.exfat.progress.upcase.checksum >> 1 |
@@ -13294,13 +13692,13 @@ static afatfsOperationStatus_e afatfs_exfatMountContinue(void)
                     sector[n + 1];
                 afatfs.initState.exfat.progress.upcase.offset += 2;
                 if (afatfs.upcaseSkip) {
-                    if (!word || afatfs.initState.exfat.progress.upcase.codepoint + word > 65536) {
+                    if (!word || afatfs.initState.exfat.progress.upcase.codepoint + word > FAT_UTF16_CODEPOINT_COUNT) {
                         return AFATFS_OPERATION_FAILURE;
                     }
                     uint32_t end = afatfs.initState.exfat.progress.upcase.codepoint + word;
                     for (; afatfs.initState.exfat.progress.upcase.codepoint < end &&
-                        afatfs.initState.exfat.progress.upcase.codepoint < 128;
-                        afatfs.initState.exfat.progress.upcase.codepoint++) {
+                         afatfs.initState.exfat.progress.upcase.codepoint < AFATFS_ASCII_CODEPOINT_COUNT;
+                         afatfs.initState.exfat.progress.upcase.codepoint++) {
                         afatfs.upcaseAscii[afatfs.initState.exfat.progress.upcase.codepoint] =
                             (uint16_t)afatfs.initState.exfat.progress.upcase.codepoint;
                     }
@@ -13309,16 +13707,16 @@ static afatfsOperationStatus_e afatfs_exfatMountContinue(void)
                 } else if (word == 0xFFFF && afatfs.initState.exfat.progress.upcase.codepoint != 0xFFFF) {
                     afatfs.upcaseSkip = true;
                 } else {
-                    if (afatfs.initState.exfat.progress.upcase.codepoint >= 65536) {
+                    if (afatfs.initState.exfat.progress.upcase.codepoint >= FAT_UTF16_CODEPOINT_COUNT) {
                         return AFATFS_OPERATION_FAILURE;
                     }
-                    if (afatfs.initState.exfat.progress.upcase.codepoint < 128) {
+                    if (afatfs.initState.exfat.progress.upcase.codepoint < AFATFS_ASCII_CODEPOINT_COUNT) {
                         afatfs.upcaseAscii[afatfs.initState.exfat.progress.upcase.codepoint] = word;
                     }
                     ++afatfs.initState.exfat.progress.upcase.codepoint;
                 }
             }
-            if (afatfs.upcaseSkip || afatfs.initState.exfat.progress.upcase.codepoint != 65536 ||
+            if (afatfs.upcaseSkip || afatfs.initState.exfat.progress.upcase.codepoint != FAT_UTF16_CODEPOINT_COUNT ||
                 afatfs.initState.exfat.progress.upcase.checksum != afatfs.initState.exfat.upcaseChecksum) {
                 return AFATFS_OPERATION_FAILURE;
             }
@@ -13333,7 +13731,7 @@ static afatfsOperationStatus_e afatfs_exfatMountContinue(void)
 
 /* ==================== Persistence journal ==================== */
 
-#if defined(ASYNCFS_ENABLE_EXFAT) || defined(AFATFS_ENABLE_FAT_JOURNAL)
+#if defined(ASYNCFS_ENABLE_EXFAT) || defined(AFATFS_HAS_FAT_JOURNAL)
 /**
  * @brief Forget undo capture when a cache descriptor is reassigned.
  * @param descriptor Cache slot being assigned to a different sector.
@@ -13620,7 +14018,7 @@ static uint32_t afatfs_crc32Update(uint32_t crc, const uint8_t *bytes, unsigned 
 }
 #endif
 
-#ifdef AFATFS_ENABLE_JOURNAL
+#ifdef AFATFS_HAS_JOURNAL_ENGINE
 /**
  * @brief Test whether journal protection permits buffering this file's allocation metadata.
  * @param file File handle whose cursor, metadata or pending operation is accessed.
@@ -13667,7 +14065,7 @@ static AFATFS_INLINE void afatfs_journalFinishMount(void)
  */
 static AFATFS_INLINE bool afatfs_journalShutdown(void)
 {
-#ifdef AFATFS_ENABLE_FAT_JOURNAL
+#ifdef AFATFS_HAS_FAT_JOURNAL
     if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && !afatfs_fatJournalShutdown()) {
         return false;
     }
@@ -13823,7 +14221,7 @@ static bool afatfs_deferBackgroundFlush(void)
  * @param record True to select the undo-record signature; false to select the journal-header signature.
  * @return Pointer to the selected static eight-byte journal signature.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static const char *afatfs_jmagic(bool record)
 {
@@ -13839,7 +14237,7 @@ static const char *afatfs_jmagic(bool record)
  * @param bytes Byte range containing the serialized data to decode, checksum or update.
  * @return Decoded 32-bit unsigned journal field.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static uint32_t afatfs_jget(const uint8_t *bytes)
 {
@@ -13850,7 +14248,7 @@ static uint32_t afatfs_jget(const uint8_t *bytes)
  * @param bytes Byte range containing the serialized data to decode, checksum or update.
  * @param value Integer value to encode, store or round.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static void afatfs_jput(uint8_t *bytes, uint32_t value)
 {
@@ -13864,7 +14262,7 @@ static void afatfs_jput(uint8_t *bytes, uint32_t value)
  * @param length Number of input bytes included in the checksum calculation.
  * @return CRC-32 of the supplied journal byte range.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static uint32_t afatfs_jcrc(const uint8_t *bytes, unsigned length)
 {
@@ -13873,7 +14271,7 @@ static uint32_t afatfs_jcrc(const uint8_t *bytes, unsigned length)
 /**
  * @brief Latch an unresolved journal error and prevent unsafe writable progress.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static void afatfs_jfail(void)
 {
@@ -13886,7 +14284,7 @@ static void afatfs_jfail(void)
  * @param offset Sector offset within the validated journal extent.
  * @return Physical sector corresponding to the journal-relative offset.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static uint32_t afatfs_jsector(uint32_t offset)
 {
@@ -13899,7 +14297,7 @@ static uint32_t afatfs_jsector(uint32_t offset)
  * @param buffer Original journal scratch buffer, or NULL on backend failure.
  * @param generation Media-generation identifier supplied when the transfer started.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static void afatfs_jcomplete(sdcardBlockOperation_e operation, uint32_t sector, uint8_t *buffer, uint32_t generation)
 {
@@ -13918,7 +14316,7 @@ static void afatfs_jcomplete(sdcardBlockOperation_e operation, uint32_t sector, 
  * @param sector Physical sector, generated sector or sector-buffer output used by this operation.
  * @return True only when this transfer has completed successfully; false while busy, retrying or failed.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static bool afatfs_jio(bool writing, uint32_t sector)
 {
@@ -13953,7 +14351,7 @@ static bool afatfs_jio(bool writing, uint32_t sector)
  * @brief Validate the journal header signature, layout and checksum.
  * @return True when the condition or completion described above holds; false otherwise.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static bool afatfs_jvalidHeader(void)
 {
@@ -13972,13 +14370,13 @@ static bool afatfs_jvalidHeader(void)
  * @brief Prepare and submit the next alternating journal header.
  * @return True once the new header write is acknowledged; false while transfer progress is pending.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static bool afatfs_jwriteHeader(void)
 {
     afatfsJournal_t *state = &afatfs.journal;
     if (!state->headerPrepared) {
-        memset(state->io, 0, 512);
+        memset(state->io, 0, FAT_SUPPORTED_SECTOR_SIZE);
         memcpy(state->io, afatfs_jmagic(false), 8);
         afatfs_jput(state->io + 8, ++state->sequence);
         afatfs_jput(state->io + 12, state->epoch);
@@ -14008,7 +14406,7 @@ static bool afatfs_jwriteHeader(void)
  * @brief Validate an undo record's signature, epoch, checksum and target-sector range.
  * @return True when the record in the scratch sector is valid and targets permitted non-journal metadata.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static bool afatfs_jrecord(void)
 {
@@ -14024,7 +14422,7 @@ static bool afatfs_jrecord(void)
  * @param file File handle whose cursor, metadata or pending operation is accessed.
  * @return True when this file operation permits a shared checkpoint, even if the handle remains open.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static bool afatfs_jfileQuiescent(const afatfsFile_t *file)
 {
@@ -14074,7 +14472,7 @@ static bool afatfs_jfileQuiescent(const afatfsFile_t *file)
  * @brief Test whether all relevant files permit the journal's current checkpoint boundary.
  * @return True when file and cache state permits the shared checkpoint boundary.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static bool afatfs_jquiescent(void)
 {
@@ -14122,7 +14520,7 @@ static bool afatfs_jquiescent(void)
  * @brief Test whether journal work has crossed the required durable commit boundary.
  * @return True when no journal is active or the journal has reached its idle committed boundary.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static bool afatfs_journalCommitted(void)
 {
@@ -14132,7 +14530,7 @@ static bool afatfs_journalCommitted(void)
  * @brief Report a journal error that prevents further safe writable progress.
  * @return True when the condition or completion described above holds; false otherwise.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static bool afatfs_journalUnresolvedError(void)
 {
@@ -14143,7 +14541,7 @@ static bool afatfs_journalUnresolvedError(void)
  * @brief Select the validated alternating header used to resume journal processing.
  * @param slot Alternating journal-header slot selected for processing.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static void afatfs_jselectHeader(uint32_t slot)
 {
@@ -14164,7 +14562,7 @@ static void afatfs_jselectHeader(uint32_t slot)
  * @return AFATFS_OPERATION_SUCCESS when this step completes, AFATFS_OPERATION_IN_PROGRESS while work is pending,
  * or AFATFS_OPERATION_FAILURE on error.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static afatfsOperationStatus_e afatfs_journalBeforeWrite(int index)
 {
@@ -14202,7 +14600,7 @@ static afatfsOperationStatus_e afatfs_journalBeforeWrite(int index)
 /**
  * @brief Advance capture, commit and checkpoint writes while honoring backend acknowledgements.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static void afatfs_journalPoll(void)
 {
@@ -14229,8 +14627,9 @@ static void afatfs_journalPoll(void)
                     afatfs_jfail();
                     break;
                 }
-                memcpy(state->io, afatfs_cacheSectorGetMemory(state->work.capture.pendingCache), 512);
-                state->work.capture.record.imageCRC = afatfs_jcrc(state->io, 512);
+                memcpy(state->io, afatfs_cacheSectorGetMemory(state->work.capture.pendingCache),
+                    FAT_SUPPORTED_SECTOR_SIZE);
+                state->work.capture.record.imageCRC = afatfs_jcrc(state->io, FAT_SUPPORTED_SECTOR_SIZE);
                 state->phase = AFATFS_JOURNAL_IMAGE_WRITE;
             } else if (afatfs_jio(false, afatfs_jsector(2 + 2 * state->work.capture.record.scan))) {
                 if (!afatfs_jrecord()) {
@@ -14246,7 +14645,7 @@ static void afatfs_journalPoll(void)
             break;
         case AFATFS_JOURNAL_IMAGE_WRITE:
             if (afatfs_jio(true, afatfs_jsector(3 + 2 * state->count))) {
-                memset(state->io, 0, 512);
+                memset(state->io, 0, FAT_SUPPORTED_SECTOR_SIZE);
                 memcpy(state->io, afatfs_jmagic(true), 8);
                 afatfs_jput(state->io + 8, state->epoch);
                 afatfs_jput(state->io + 12, state->work.capture.pendingSector);
@@ -14290,7 +14689,7 @@ static void afatfs_journalPoll(void)
  * @return AFATFS_OPERATION_SUCCESS when this step completes, AFATFS_OPERATION_IN_PROGRESS while work is pending,
  * or AFATFS_OPERATION_FAILURE on error.
  *
- * @note Available when AFATFS_ENABLE_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_JOURNAL_ENGINE is enabled.
  */
 static afatfsOperationStatus_e afatfs_journalRecover(void)
 {
@@ -14315,7 +14714,7 @@ static afatfsOperationStatus_e afatfs_journalRecover(void)
             break;
         case AFATFS_JOURNAL_RECOVERY_VALIDATE_IMAGE:
             if (afatfs_jio(false, afatfs_jsector(3 + 2 * (state->work.recovery.progress - 1)))) {
-                if (afatfs_jcrc(state->io, 512) != state->work.recovery.imageCRC) {
+                if (afatfs_jcrc(state->io, FAT_SUPPORTED_SECTOR_SIZE) != state->work.recovery.imageCRC) {
                     afatfs_jfail();
                 } else {
                     state->work.recovery.progress--;
@@ -14341,7 +14740,7 @@ static afatfsOperationStatus_e afatfs_journalRecover(void)
             break;
         case AFATFS_JOURNAL_RECOVERY_REPLAY_READ_IMAGE:
             if (afatfs_jio(false, afatfs_jsector(3 + 2 * (state->work.recovery.progress - 1)))) {
-                if (afatfs_jcrc(state->io, 512) != state->work.recovery.imageCRC) {
+                if (afatfs_jcrc(state->io, FAT_SUPPORTED_SECTOR_SIZE) != state->work.recovery.imageCRC) {
                     afatfs_jfail();
                 } else {
                     state->mount.recoveryPhase = AFATFS_JOURNAL_RECOVERY_REPLAY_WRITE_IMAGE;
@@ -14362,7 +14761,7 @@ static afatfsOperationStatus_e afatfs_journalRecover(void)
 }
 #endif
 
-#ifdef AFATFS_ENABLE_FAT_JOURNAL
+#ifdef AFATFS_HAS_FAT_JOURNAL
 /**
  * @brief Reject ordinary FAT32 writes that target the owned journal extent.
  * @param physicalSectorIndex Physical sector requested by the cache.
@@ -14390,7 +14789,7 @@ static AFATFS_INLINE bool afatfs_fatJournalAllowsSector(LBA_t physicalSectorInde
  * @return AFATFS_OPERATION_SUCCESS when this step completes, AFATFS_OPERATION_IN_PROGRESS while work is pending,
  * or AFATFS_OPERATION_FAILURE on error.
  *
- * @note Available when AFATFS_ENABLE_FAT_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_FAT_JOURNAL is enabled.
  */
 static afatfsOperationStatus_e afatfs_fjDirty(bool dirty)
 {
@@ -14401,7 +14800,7 @@ static afatfsOperationStatus_e afatfs_fjDirty(bool dirty)
             0, &primary, &mirror, AFATFS_CACHE_READ | AFATFS_CACHE_WRITE, AFATFS_FAT_MIRROR_STATE(NULL) 0);
     if (status == AFATFS_OPERATION_SUCCESS) {
         primary.fat32[1] = dirty ? primary.fat32[1] & ~0x08000000U : primary.fat32[1] | 0x08000000U;
-        memcpy(mirror, primary.bytes, 512);
+        memcpy(mirror, primary.bytes, FAT_SUPPORTED_SECTOR_SIZE);
     }
     return status;
 }
@@ -14411,7 +14810,7 @@ static afatfsOperationStatus_e afatfs_fjDirty(bool dirty)
  * @return AFATFS_OPERATION_SUCCESS when this step completes, AFATFS_OPERATION_IN_PROGRESS while work is pending,
  * or AFATFS_OPERATION_FAILURE on error.
  *
- * @note Available when AFATFS_ENABLE_FAT_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_FAT_JOURNAL is enabled.
  */
 static afatfsOperationStatus_e afatfs_fatJournalMount(void)
 {
@@ -14433,10 +14832,11 @@ static afatfsOperationStatus_e afatfs_fatJournalMount(void)
                 return status;
             }
             journalState->serial = ((fatVolumeID_t *)buffer)->fat.fatDescriptor.fat32.volumeID;
-            uint64_t capacity = (uint64_t)2 * afatfs.fatSectors + 64;
+            uint64_t capacity = (uint64_t)2 * afatfs.fatSectors + AFATFS_JOURNAL_EXTRA_RECORD_CAPACITY;
             uint64_t sectors =
                 (2 + 2 * capacity + afatfs.sectorsPerCluster - 1) / afatfs.sectorsPerCluster * afatfs.sectorsPerCluster;
-            if (sectors * 512 > UINT32_MAX || sectors / afatfs.sectorsPerCluster > afatfs.numClusters) {
+            if (sectors * FAT_SUPPORTED_SECTOR_SIZE > UINT32_MAX ||
+                sectors / afatfs.sectorsPerCluster > afatfs.numClusters) {
                 afatfs_jfail();
                 break;
             }
@@ -14467,8 +14867,9 @@ static afatfsOperationStatus_e afatfs_fatJournalMount(void)
             }
             if (entry && !fat_isDirectoryEntryEmpty(entry) && !memcmp(entry->fileName, "AFATFS  JNL", 11)) {
                 afatfs_fileLoadDirectoryEntry(file, entry);
-                if (file->type != AFATFS_FILE_TYPE_NORMAL || file->logicalSize != journalState->sectors * 512 ||
-                    (file->attrib & 7) != 7 || file->firstCluster < 2 ||
+                if (file->type != AFATFS_FILE_TYPE_NORMAL ||
+                    file->logicalSize != journalState->sectors * FAT_SUPPORTED_SECTOR_SIZE || (file->attrib & 7) != 7 ||
+                    file->firstCluster < 2 ||
                     file->firstCluster - 2 + journalState->sectors / afatfs.sectorsPerCluster > afatfs.numClusters) {
                     afatfs_jfail();
                     break;
@@ -14619,7 +15020,7 @@ static afatfsOperationStatus_e afatfs_fatJournalMount(void)
                 journalState->lifecycle.initPhase = AFATFS_JOURNAL_INIT_PROVISION_ALLOCATE_EXTENT;
             } else {
                 if (!journalState->ioPending && !journalState->ioDone) {
-                    memset(journalState->io, 0, 512);
+                    memset(journalState->io, 0, FAT_SUPPORTED_SECTOR_SIZE);
                 }
                 if (afatfs_jio(true, afatfs_jsector(journalState->work.setup.progress))) {
                     journalState->work.setup.progress++;
@@ -14644,7 +15045,7 @@ static afatfsOperationStatus_e afatfs_fatJournalMount(void)
         case AFATFS_JOURNAL_INIT_PROVISION_FLUSH_ALLOCATION:
             if (afatfs_flushCache()) {
                 file->firstCluster = journalState->firstCluster;
-                file->physicalSize = journalState->sectors * 512;
+                file->physicalSize = journalState->sectors * FAT_SUPPORTED_SECTOR_SIZE;
                 file->logicalSize = file->physicalSize;
                 journalState->lifecycle.initPhase = AFATFS_JOURNAL_INIT_PROVISION_PUBLISH_FILE;
             }
@@ -14689,7 +15090,7 @@ static afatfsOperationStatus_e afatfs_fatJournalMount(void)
  * @brief Drain the FAT32 journal and publish its clean shutdown state.
  * @return True when the journal and clean markers have completed their shutdown barriers.
  *
- * @note Available when AFATFS_ENABLE_FAT_JOURNAL is enabled.
+ * @note Available when AFATFS_HAS_FAT_JOURNAL is enabled.
  */
 static bool afatfs_fatJournalShutdown(void)
 {
@@ -14744,6 +15145,33 @@ static bool afatfs_fatJournalShutdown(void)
  */
 static afatfsOperationStatus_e afatfs_journalMount(void)
 {
+#ifndef AFATFS_ENABLE_JOURNAL
+    // Without journaling, keep exFAT metadata/data writes and dirty markers,
+    // but never provision, capture, replay or checkpoint an undo journal.
+    // A dirty or write-protected volume remains read-only; no recovery is faked.
+    if (afatfs.readOnly) {
+        afatfs_initFileHandle(&afatfs.openFiles[0]);
+        return AFATFS_OPERATION_SUCCESS;
+    }
+    if (afatfs.journal.lifecycle.initPhase == AFATFS_JOURNAL_INIT_PREPARE) {
+        uint8_t *sector;
+        afatfsOperationStatus_e status = afatfs_cacheSector(
+            afatfs.partitionStartSector, &sector, AFATFS_CACHE_READ | AFATFS_CACHE_WRITE, 0);
+        if (status != AFATFS_OPERATION_SUCCESS) {
+            return status;
+        }
+        sector[106] |= 2;
+        sector[112] = 0xFF;
+        afatfs.journal.lifecycle.initPhase = AFATFS_JOURNAL_INIT_FLUSH_DIRTY;
+        return AFATFS_OPERATION_IN_PROGRESS;
+    }
+    if (!afatfs_flushCache()) {
+        return AFATFS_OPERATION_IN_PROGRESS;
+    }
+    afatfs_initFileHandle(&afatfs.openFiles[0]);
+    afatfs_chdir(NULL);
+    return AFATFS_OPERATION_SUCCESS;
+#else
     // GPT write protection forbids provisioning and recovery writes, including dirty-flag changes.
     if (afatfs.partitionType == AFATFS_PARTITION_EXFAT_READ_ONLY) {
         afatfs_initFileHandle(&afatfs.openFiles[0]);
@@ -14759,17 +15187,19 @@ static afatfsOperationStatus_e afatfs_journalMount(void)
     }
     switch (journalState->lifecycle.initPhase) {
         case AFATFS_JOURNAL_INIT_PREPARE: {
-            uint64_t capacity = (uint64_t)afatfs.fatSectors + ((uint64_t)afatfs.bitmapLength + 511) / 512 + 64;
-            uint64_t bytes = (2 + 2 * capacity) * 512;
+            uint64_t capacity = (uint64_t)afatfs.fatSectors +
+                ((uint64_t)afatfs.bitmapLength + 511) / FAT_SUPPORTED_SECTOR_SIZE +
+                AFATFS_JOURNAL_EXTRA_RECORD_CAPACITY;
+            uint64_t bytes = (2 + 2 * capacity) * FAT_SUPPORTED_SECTOR_SIZE;
             bytes = (bytes + afatfs_clusterSize() - 1) / afatfs_clusterSize() * afatfs_clusterSize();
             if (bytes > UINT32_MAX) {
                 afatfs_jfail();
                 break;
             }
             journalState->capacity = (uint32_t)capacity;
-            journalState->sectors = (uint32_t)(bytes / 512);
+            journalState->sectors = (uint32_t)(bytes / FAT_SUPPORTED_SECTOR_SIZE);
             if (journalState->found) {
-                fileHandle->exfatEntryCount = 3;
+                fileHandle->exfatEntryCount = AFATFS_EXFAT_MIN_FILE_ENTRIES;
                 if (afatfs_exfatLoadEntrySet(fileHandle, AFATFS_JOURNAL_NAME) != 1 || !fileHandle->exfatNoFatChain ||
                     fileHandle->logicalSize != bytes || fileHandle->validDataLength != bytes ||
                     (fileHandle->attrib & FAT_FILE_ATTRIBUTE_DIRECTORY)) {
@@ -14907,7 +15337,7 @@ static afatfsOperationStatus_e afatfs_journalMount(void)
                 break;
             }
             if (!journalState->ioPending && !journalState->ioDone) {
-                memset(journalState->io, 0, 512);
+                memset(journalState->io, 0, FAT_SUPPORTED_SECTOR_SIZE);
             }
             if (afatfs_jio(true, afatfs_jsector(journalState->work.setup.progress)) == 1) {
                 journalState->work.setup.progress++;
@@ -14931,7 +15361,7 @@ static afatfsOperationStatus_e afatfs_journalMount(void)
             }
             fileHandle->firstCluster = journalState->firstCluster;
             fileHandle->exfatNoFatChain = true;
-            fileHandle->physicalSize = journalState->sectors * 512;
+            fileHandle->physicalSize = journalState->sectors * FAT_SUPPORTED_SECTOR_SIZE;
             fileHandle->logicalSize = fileHandle->physicalSize;
             fileHandle->validDataLength = fileHandle->physicalSize;
             fileHandle->committedDataLength = fileHandle->physicalSize;
@@ -14977,5 +15407,6 @@ static afatfsOperationStatus_e afatfs_journalMount(void)
             break;
     }
     return AFATFS_OPERATION_IN_PROGRESS;
+#endif
 }
 #endif

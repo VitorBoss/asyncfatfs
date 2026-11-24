@@ -83,6 +83,55 @@ afatfsOperationStatus_e afatfs_fseek(
     afatfsFilePtr_t file, int32_t offset, afatfsSeek_e whence, afatfsFileCallback_t callback, void *user);
 bool afatfs_ftell(afatfsFilePtr_t file, uint32_t *position);
 bool afatfs_fGetSize(afatfsFilePtr_t file, uint32_t *size);
+#ifdef AFATFS_DEBUG
+// Pure diagnostic snapshot: an allocation/file-metadata/FAT-cursor operation or journal
+// checkpoint is pending. This is a phase indicator, not exclusive CPU time or
+// a classification of every cached sector. Does not poll, mutate state or do I/O.
+bool afatfs_metadataOperationPending(afatfsFilePtr_t file);
+
+// Stable diagnostic labels, independent of private state-machine enum values.
+// Journal phases take precedence when allocation is waiting on a checkpoint.
+typedef enum {
+    AFATFS_WRITE_PHASE_NONE,
+    AFATFS_WRITE_PHASE_FILE_OPERATION,
+    AFATFS_WRITE_PHASE_FAT_CURSOR,
+    AFATFS_WRITE_PHASE_ALLOC_FIND,
+    AFATFS_WRITE_PHASE_ALLOC_BITMAP,
+    AFATFS_WRITE_PHASE_ALLOC_CONVERT_CHAIN,
+    AFATFS_WRITE_PHASE_ALLOC_ZERO_DIRECTORY,
+    AFATFS_WRITE_PHASE_ALLOC_FAT_DURABLE,
+    AFATFS_WRITE_PHASE_ALLOC_BITMAP_DURABLE,
+    AFATFS_WRITE_PHASE_ALLOC_UPDATE_FAT1,
+    AFATFS_WRITE_PHASE_ALLOC_NEW_CLUSTER_DURABLE,
+    AFATFS_WRITE_PHASE_ALLOC_UPDATE_FAT2,
+    AFATFS_WRITE_PHASE_ALLOC_UPDATE_DIRECTORY,
+    AFATFS_WRITE_PHASE_ALLOC_COMPLETE,
+    AFATFS_WRITE_PHASE_ALLOC_FAILURE,
+    AFATFS_WRITE_PHASE_ALLOC_BATCH_FIND,
+    AFATFS_WRITE_PHASE_ALLOC_BATCH_LINKS,
+    AFATFS_WRITE_PHASE_ALLOC_BATCH_DURABLE,
+    AFATFS_WRITE_PHASE_ALLOC_COLLECT,
+    AFATFS_WRITE_PHASE_SUPERCLUSTER_SETUP,
+    AFATFS_WRITE_PHASE_SUPERCLUSTER_FAT,
+    AFATFS_WRITE_PHASE_SUPERCLUSTER_DIRECTORY,
+    AFATFS_WRITE_PHASE_JOURNAL_START,
+    AFATFS_WRITE_PHASE_JOURNAL_INDEX_READ,
+    AFATFS_WRITE_PHASE_JOURNAL_IMAGE_WRITE,
+    AFATFS_WRITE_PHASE_JOURNAL_RECORD_WRITE,
+    AFATFS_WRITE_PHASE_JOURNAL_RECORD_HEADER,
+    AFATFS_WRITE_PHASE_JOURNAL_CAPTURE_DONE,
+    AFATFS_WRITE_PHASE_JOURNAL_COMMIT,
+    AFATFS_WRITE_PHASE_JOURNAL_ERROR,
+    AFATFS_WRITE_PHASE_FIND_BITMAP_SCAN,
+    AFATFS_WRITE_PHASE_FIND_CACHE_PRESSURE,
+    AFATFS_WRITE_PHASE_FIND_CACHE_FLUSH,
+    AFATFS_WRITE_PHASE_FIND_BITMAP_READ,
+    AFATFS_WRITE_PHASE_FIND_BITMAP_CHAIN,
+    AFATFS_WRITE_PHASE_COUNT
+} afatfsWriteDiagnosticPhase_e;
+// Pure snapshot; no clock, I/O, counters, state changes or buffer ownership.
+uint8_t afatfs_writeDiagnosticPhase(afatfsFilePtr_t file);
+#endif
 bool afatfs_fGetFileInfo(afatfsFilePtr_t file, fatDirectoryEntry_t **entry);
 bool afatfs_fGetExFatFileInfo(afatfsFilePtr_t file, const exFatFileEntry_t **entry, const exFatStreamEntry_t **stream);
 
@@ -183,10 +232,16 @@ typedef struct afatfsDirectory_t {
 typedef void (*afatfsResultCallback_t)(afatfsError_e result, void *user);
 typedef uint32_t (*afatfsForwardCallback_t)(const uint8_t *data, uint32_t size, void *user);
 
+// The minimum holds one directory-entry workspace; the default also gives
+// getcwd room for path frames. These are caller-owned bytes, not library RAM.
+#define AFATFS_REQUEST_MIN_SCRATCH_SIZE 32
+// Private operation slots retain the existing request ABI and field layout.
+#define AFATFS_REQUEST_VALUE_SLOTS 16
+
 #ifndef AFATFS_REQUEST_SCRATCH_SIZE
 #define AFATFS_REQUEST_SCRATCH_SIZE 256
 #endif
-#if AFATFS_REQUEST_SCRATCH_SIZE < 32
+#if AFATFS_REQUEST_SCRATCH_SIZE < AFATFS_REQUEST_MIN_SCRATCH_SIZE
 #error "AFATFS_REQUEST_SCRATCH_SIZE must be at least 32 bytes."
 #endif
 // Caller-owned workspace, reusable after complete/callback. No heap or per-file workspace is added.
@@ -203,7 +258,7 @@ typedef struct afatfsRequest_t {
     afatfsFilePtr_t other;
     afatfsForwardCallback_t consumer;
     void *consumerUser;
-    uint32_t value[16];
+    uint32_t value[AFATFS_REQUEST_VALUE_SLOTS];
     afatfsFileInfo_t info;
     afatfsDirectory_t directory;
     // Keep scratch after word-aligned members: getcwd stores path frames here.
@@ -230,7 +285,7 @@ bool afatfs_write(afatfsRequest_t *request, afatfsFilePtr_t file, const uint8_t 
     afatfsResultCallback_t callback, void *user);
 
 typedef struct afatfsVolumeInfo_t {
-    char label[12];
+    char label[FAT_VOLUME_LABEL_BUFFER_SIZE];
     uint32_t serial;
     uint32_t clusterSize;
     uint32_t totalClusters;
@@ -282,12 +337,14 @@ typedef struct afatfsFormatOptions_t {
     uint32_t sectorsPerCluster; // Power of two; 0 chooses automatically.
     uint32_t serial;
 } afatfsFormatOptions_t;
+// The formatter exposes four partition slots for both MBR and GPT; GPT GUIDs
+// retain their fixed sixteen-byte disk representation.
 typedef struct afatfsPartitionOptions_t {
     uint32_t sectorCount;
-    uint32_t start[4];
-    uint32_t length[4];
-    uint8_t type[4]; // MBR types; GPT partitions use Microsoft Basic Data.
-    uint8_t diskGuid[16];
+    uint32_t start[MBR_PRIMARY_PARTITION_COUNT];
+    uint32_t length[MBR_PRIMARY_PARTITION_COUNT];
+    uint8_t type[MBR_PRIMARY_PARTITION_COUNT]; // MBR types; GPT partitions use Microsoft Basic Data.
+    uint8_t diskGuid[GPT_GUID_BYTES];
     bool gpt;
 } afatfsPartitionOptions_t;
 // Destructive operations require an already unmounted filesystem; only explicit ranges are written.

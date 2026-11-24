@@ -24,6 +24,9 @@
 #define FAT_VOLUME_ID_SIGNATURE_1 0x55
 #define FAT_VOLUME_ID_SIGNATURE_2 0xAA
 
+// Fixed sector width supported by both the filesystem and its journal adapter.
+// This is a backend/format contract, not a configurable buffer-size policy.
+#define FAT_SUPPORTED_SECTOR_SIZE 512
 #define FAT_DIRECTORY_ENTRY_SIZE 32
 #define FAT_SMALLEST_LEGAL_CLUSTER_NUMBER 2
 
@@ -40,9 +43,46 @@
 #define FAT_FILE_ATTRIBUTE_DIRECTORY 0x10
 #define FAT_FILE_ATTRIBUTE_ARCHIVE 0x20
 
+// Fixed disk field widths, not configurable runtime limits. Keep packed record
+// order and sizes unchanged; a short name stores its base and extension together.
+#define FAT_SHORT_NAME_BASE_LENGTH 8
+#define FAT_SHORT_NAME_EXTENSION_LENGTH 3
+#define FAT_VOLUME_LABEL_LENGTH 11
+#define FAT_VOLUME_LABEL_BUFFER_SIZE 12 // Eleven label bytes plus the C terminator.
+#define FAT_FILESYSTEM_TYPE_LENGTH 8
+#define FAT_OEM_NAME_LENGTH 8
+#define FAT_BOOT_JUMP_BYTES 3
+#define FAT_BOOT_PARAMETER_BLOCK_BYTES 109
+#define MBR_CHS_FIELD_BYTES 3
+#define MBR_PRIMARY_PARTITION_COUNT 4
+#define GPT_GUID_BYTES 16
+
+// VFAT entries hold thirteen UTF-16 units. Twenty entries cover the maximum
+// 255-unit name; the ordinal occupies the low five bits of the sequence byte.
+#define FAT_LONG_NAME_MAX_UNITS 255
+#define FAT_LFN_UNITS_PER_ENTRY 13
+#define FAT_LFN_MAX_ENTRIES 20
+#define FAT_LFN_ORDINAL_MASK 0x1F
+#define FAT_LFN_PADDING_UNIT 0xFFFF
+// Exclusive bound of a UTF-16 code-unit value, shared by the BMP conversion
+// tables and the exFAT upcase-table reader. Both integer spellings previously
+// used (65536 and 0x10000) have the same type on the supported ABIs.
+#define FAT_UTF16_CODEPOINT_COUNT 65536
+#define FAT_ALIAS_PREFIX_LENGTH 6 // Reserve two bytes of the base for "~1".
+
+// Values at or above these markers end a chain. FAT32 reserves the upper four
+// bits of each entry; mask those bits before interpreting a cluster number.
+#define FAT16_END_OF_CHAIN_MIN 0xFFF8
+#define FAT32_END_OF_CHAIN_MIN 0x0FFFFFF8
+#define EXFAT_END_OF_CHAIN_MIN 0xFFFFFFF8
+#define FAT32_CLUSTER_NUMBER_MASK 0x0FFFFFFF
+#define FAT_VOLUME_LABEL_ATTRIBUTE_MASK 0x3F // Ignore the two reserved attribute bits.
+#define EXFAT_ENTRY_CHECKSUM_LOW_OFFSET 2
+#define EXFAT_ENTRY_CHECKSUM_HIGH_OFFSET 3
+
 #define FAT_FILENAME_LENGTH 11
 #define FAT_DELETED_FILE_MARKER 0xE5
-#define FAT_LONG_FILENAME_LENGTH 256
+#define FAT_LONG_FILENAME_LENGTH 256 // Space for 255 name units and the C terminator.
 #define FAT_LONG_FILENAME_ENTRY 0x40
 
 // exFAT directory entry types
@@ -54,8 +94,11 @@
 #define EXFAT_DIR_STREAM 0xC0   // Stream extension
 #define EXFAT_DIR_FILENAME 0xC1 // Name extension
 
-#define FAT_MAKE_DATE(year, month, day) (day | (month << 5) | ((year - 1980) << 9))
-#define FAT_MAKE_TIME(hour, minute, second) ((second / 2) | (minute << 5) | (hour << 11))
+// Packed DOS timestamps use years since 1980 and two-second time resolution.
+#define FAT_DATE_BASE_YEAR 1980
+#define FAT_TIME_SECOND_RESOLUTION 2
+#define FAT_MAKE_DATE(year, month, day) (day | (month << 5) | ((year - FAT_DATE_BASE_YEAR) << 9))
+#define FAT_MAKE_TIME(hour, minute, second) ((second / FAT_TIME_SECOND_RESOLUTION) | (minute << 5) | (hour << 11))
 
 typedef enum {
     FAT_FILESYSTEM_TYPE_INVALID,
@@ -67,9 +110,9 @@ typedef enum {
 
 typedef struct mbrPartitionEntry_t {
     uint8_t bootFlag;
-    uint8_t chsBegin[3];
+    uint8_t chsBegin[MBR_CHS_FIELD_BYTES];
     uint8_t type;
-    uint8_t chsEnd[3];
+    uint8_t chsEnd[MBR_CHS_FIELD_BYTES];
     uint32_t lbaBegin;
     uint32_t numSectors;
 } FAT_PACKED mbrPartitionEntry_t;
@@ -79,8 +122,8 @@ typedef struct fat16Descriptor_t {
     uint8_t reserved1;
     uint8_t bootSignature;
     uint32_t volumeID;
-    char volumeLabel[11];
-    char fileSystemType[8];
+    char volumeLabel[FAT_VOLUME_LABEL_LENGTH];
+    char fileSystemType[FAT_FILESYSTEM_TYPE_LENGTH];
 } FAT_PACKED fat16Descriptor_t;
 
 typedef struct fat32Descriptor_t {
@@ -95,8 +138,8 @@ typedef struct fat32Descriptor_t {
     uint8_t reserved1;
     uint8_t bootSignature;
     uint32_t volumeID;
-    char volumeLabel[11];
-    char fileSystemType[8];
+    char volumeLabel[FAT_VOLUME_LABEL_LENGTH];
+    char fileSystemType[FAT_FILESYSTEM_TYPE_LENGTH];
 } FAT_PACKED fat32Descriptor_t;
 
 typedef struct bpbFat_t {
@@ -139,10 +182,10 @@ typedef struct bpbExFat_t {
 } FAT_PACKED bpbExFat_t;
 
 typedef struct fatVolumeID_t {
-    uint8_t jmpBoot[3];
-    char oemName[8];
+    uint8_t jmpBoot[FAT_BOOT_JUMP_BYTES];
+    char oemName[FAT_OEM_NAME_LENGTH];
     union {
-        uint8_t bpb[109];
+        uint8_t bpb[FAT_BOOT_PARAMETER_BLOCK_BYTES];
         bpbExFat_t exFat;
         bpbFat_t fat;
     };

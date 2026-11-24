@@ -1,6 +1,11 @@
 #pragma once
 
+#include "fat_standard.h"
+
 #define AFATFS_JOURNAL_NAME "AFATFS.JNL"
+
+// One complete backend sector for immutable in-flight header/image I/O.
+// Share the filesystem sector contract; preserve explicit buffer alignment.
 
 // Common mount/provisioning steps. FAT32 adds discovery and chain validation;
 // both adapters use the same steps for headers, recovery and extent allocation.
@@ -64,7 +69,7 @@ typedef enum {
 } afatfsJournalPhase_e;
 // Runtime state only. Disk headers/records are serialized explicitly.
 typedef struct afatfsJournal_t {
-    AFATFS_ALIGNED uint8_t io[512];
+    AFATFS_ALIGNED uint8_t io[FAT_SUPPORTED_SECTOR_SIZE];
     uint32_t serial;
     uint32_t firstCluster;
     uint32_t sectors;

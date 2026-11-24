@@ -24,6 +24,8 @@ def static_storage(path):
     sections = {}
     section = None
     for line in path.read_text(encoding='utf-8-sig').splitlines():
+        # XC16 also emits a reservation on the label's line: _sdcard: .space 50.
+        line = re.sub(r'^\s*[A-Za-z_.$][\w.$]*:\s*', '', line)
         if match := re.match(r'\s*\.section\s+([^, ]+)(.*)', line):
             name, flags = match.groups()
             section = name if 'info' not in flags and re.search(r',(?:bss|data)(?:,|$)', flags) else None
@@ -57,6 +59,8 @@ def main():
     parser.add_argument('--compiler', default='C:/Program Files/Microchip/xc16/v2.10/bin/xc16-gcc.exe')
     parser.add_argument('--configuration', action='append', choices=CONFIGURATIONS)
     parser.add_argument('--profile', action='append', choices=PROFILES)
+    parser.add_argument('--debug-diagnostics', action='store_true')
+    parser.add_argument('--journal', action='store_true', help='Enable the unified exFAT/FAT32 journal option.')
     arguments = parser.parse_args()
     arguments.output.mkdir(parents=True, exist_ok=True)
     versions = {'after': arguments.library.resolve()}
@@ -73,6 +77,10 @@ def main():
                 measurements = {}
                 for version, library in versions.items():
                     flags = ['-mcpu=24FJ256GA702', '-std=c99', '-Os', f'-I{library}', *PROFILES[profile]]
+                    if arguments.debug_diagnostics:
+                        flags.append('-DAFATFS_DEBUG')
+                    if arguments.journal:
+                        flags.append('-DAFATFS_ENABLE_JOURNAL')
                     if configuration != 'default':
                         name = 'fat_lfn' if configuration == 'lfn_no_journal' else configuration
                         flags += ['-DAFATFS_EXTERNAL_CONFIG', f'-I{Path("tests/config", name).resolve()}']

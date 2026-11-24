@@ -1,2 +1,4 @@
 /tests/build/
 /tests/__pycache__/
+/examples/sd_benchmark/.pio/
+/examples/sd_benchmark/__pycache__/

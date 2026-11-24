@@ -140,8 +140,82 @@ static void checkReadSessions(void)
     unmount();
 }
 
+static void checkClusterReadLimits(void)
+{
+    const fatFilesystemType_e types[] = {
+        FAT_FILESYSTEM_TYPE_FAT16, FAT_FILESYSTEM_TYPE_FAT32, FAT_FILESYSTEM_TYPE_EXFAT};
+    for (unsigned index = 0; index < sizeof(types) / sizeof(types[0]); index++) {
+        memset(&afatfs, 0, sizeof(afatfs));
+        afatfs.fileSystemType = types[index];
+        afatfs.sectorsPerCluster = 8;
+        afatfs.numClusters = 20;
+        afatfs.clusterStartSector = 100;
+        afatfsFile_t *reader = &afatfs.openFiles[0];
+        reader->type = AFATFS_FILE_TYPE_NORMAL;
+        reader->mode = AFATFS_FILE_MODE_READ;
+        reader->cursorCluster = 3;
+        reader->logicalSize = 9 * SECTOR;
+        assert(checkedReadExtent(108) == 8);
+        assert(checkedReadExtent(109) == 1); // Not the cursor's physical sector.
+        reader->logicalSize = SECTOR + 1;
+        assert(checkedReadExtent(108) == 2); // Include the partial EOF sector only.
+        reader->logicalSize = 9 * SECTOR;
+        reader->cursorOffset = 7 * SECTOR;
+        assert(checkedReadExtent(115) == 1); // A fragmented successor is never assumed.
+        reader->cursorCluster = 4;
+        reader->cursorOffset = 8 * SECTOR;
+        assert(checkedReadExtent(116) == 1);
+        reader->cursorOffset = reader->logicalSize;
+        assert(checkedReadExtent(117) == 1);
+        reader->cursorOffset = 0;
+        reader->mode |= AFATFS_FILE_MODE_WRITE;
+        assert(checkedReadExtent(116) == 1);
+        reader->mode = AFATFS_FILE_MODE_READ;
+        afatfs.openFiles[1] = *reader;
+        assert(checkedReadExtent(116) == 1);
+    }
+    memset(&afatfs, 0, sizeof(afatfs));
+}
+
+#ifdef AFATFS_DEBUG
+static void checkWriteDiagnosticPhases(void)
+{
+    memset(&afatfs, 0, sizeof(afatfs));
+    afatfsFile_t *file = &afatfs.openFiles[0];
+    unsigned readsBefore = reads;
+    unsigned writesBefore = writes;
+    assert(afatfs_writeDiagnosticPhase(NULL) == AFATFS_WRITE_PHASE_NONE);
+    file->type = AFATFS_FILE_TYPE_NORMAL;
+    file->operation.active = AFATFS_FILE_OPERATION_APPEND_FREE_CLUSTER;
+    file->operation.state.appendFreeCluster.phase = AFATFS_APPEND_FREE_CLUSTER_PHASE_CONVERT_CHAIN;
+    assert(afatfs_writeDiagnosticPhase(file) == AFATFS_WRITE_PHASE_ALLOC_CONVERT_CHAIN);
+    assert(afatfs_metadataOperationPending(file));
+#ifdef AFATFS_ENABLE_JOURNAL
+    afatfs.journal.ready = true;
+    afatfs.journal.phase = AFATFS_JOURNAL_INDEX_READ;
+    assert(afatfs_writeDiagnosticPhase(file) == AFATFS_WRITE_PHASE_JOURNAL_INDEX_READ);
+    assert(afatfs.journal.phase == AFATFS_JOURNAL_INDEX_READ);
+    assert(file->operation.state.appendFreeCluster.phase == AFATFS_APPEND_FREE_CLUSTER_PHASE_CONVERT_CHAIN);
+    afatfs.journal.phase = AFATFS_JOURNAL_COMMIT;
+    assert(afatfs_writeDiagnosticPhase(NULL) == AFATFS_WRITE_PHASE_JOURNAL_COMMIT);
+    afatfs.journal.phase = AFATFS_JOURNAL_IDLE;
+    assert(afatfs_writeDiagnosticPhase(file) == AFATFS_WRITE_PHASE_ALLOC_CONVERT_CHAIN);
+#endif
+    file->operation.active = AFATFS_FILE_OPERATION_NONE;
+    assert(afatfs_writeDiagnosticPhase(file) == AFATFS_WRITE_PHASE_NONE);
+    assert(!afatfs_metadataOperationPending(file));
+    assert(reads == readsBefore && writes == writesBefore);
+    memset(&afatfs, 0, sizeof(afatfs));
+    puts("Write diagnostic phases: journal priority, allocation fallback and pure snapshots passed.");
+}
+#endif
+
 int main(void)
 {
+#ifdef AFATFS_DEBUG
+    checkWriteDiagnosticPhases();
+#endif
+    checkClusterReadLimits();
     exerciseFat(true, 1);
     mount();
     checkReadSessions();

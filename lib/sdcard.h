@@ -2,11 +2,14 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+// SD CID product names occupy bytes 3 through 7 and have no C terminator.
+#define SDCARD_CID_PRODUCT_NAME_BYTES 5
+
 // Card Identification (CID) register.
 typedef struct sdcard_cid_t {
     uint8_t manufacturerID; /* byte 0 - Manufacturer ID */
     uint16_t oemID;         /* byte 1-2 - OEM/Application ID.*/
-    char prodName[5];       /* byte 3-7 - Product name.*/
+    char prodName[SDCARD_CID_PRODUCT_NAME_BYTES]; /* byte 3-7 - Product name.*/
     uint8_t prodRevMinor:4; /* byte 8 - Product revision - n.m two 4-bit nibbles. */
     uint8_t prodRevMajor:4; /* byte 8 - Product revision - n.m two 4-bit nibbles. */
     uint32_t prodSerial;    /* byte 9-12 - Product serial 32-bit number Big Endian format. */

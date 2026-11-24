@@ -3,20 +3,23 @@
 
 #include "fat_standard.h"
 
+// Bounds of the existing compressed Unicode tables; mapping data is unchanged.
+#define FAT_UNICODE_TABLE_SPLIT 0x1000
+
 bool fat16_isEndOfChainMarker(uint16_t clusterNumber)
 {
-    return clusterNumber >= 0xFFF8;
+    return clusterNumber >= FAT16_END_OF_CHAIN_MIN;
 }
 
 // Pass the cluster number after fat32_decodeClusterNumber().
 bool fat32_isEndOfChainMarker(uint32_t clusterNumber)
 {
-    return clusterNumber >= 0x0FFFFFF8;
+    return clusterNumber >= FAT32_END_OF_CHAIN_MIN;
 }
 
 bool exFat_isEndOfChainMarker(uint32_t clusterNumber)
 {
-    return clusterNumber >= 0xFFFFFFF8;
+    return clusterNumber >= EXFAT_END_OF_CHAIN_MIN;
 }
 
 /**
@@ -26,7 +29,7 @@ bool exFat_isEndOfChainMarker(uint32_t clusterNumber)
  */
 uint32_t fat32_decodeClusterNumber(uint32_t clusterNumber)
 {
-    return clusterNumber & 0x0FFFFFFF;
+    return clusterNumber & FAT32_CLUSTER_NUMBER_MASK;
 }
 
 // fat32 needs fat32_decodeClusterNumber() applied first.
@@ -47,7 +50,7 @@ bool fat_isDirectoryEntryEmpty(fatDirectoryEntry_t *entry)
 
 bool fat_isVolumeLabel(fatDirectoryEntry_t *entry)
 {
-    return ((unsigned char)entry->attrib & 0x3F) == FAT_FILE_ATTRIBUTE_VOLUME_ID;
+    return ((unsigned char)entry->attrib & FAT_VOLUME_LABEL_ATTRIBUTE_MASK) == FAT_FILE_ATTRIBUTE_VOLUME_ID;
 }
 
 bool fat_isLfnEntry(fatDirectoryEntry_t *entry)
@@ -71,7 +74,7 @@ bool fat_isAvailableEntry(fatDirectoryEntry_t *entry, fatFilesystemType_e fileSy
  */
 void fat_convertFileNameToFATStyle(const char *fileName, uint8_t *fatFilename)
 {
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < FAT_SHORT_NAME_BASE_LENGTH; i++) {
         if (*fileName == '\0' || *fileName == '.') {
             *fatFilename = ' ';
         } else {
@@ -85,7 +88,7 @@ void fat_convertFileNameToFATStyle(const char *fileName, uint8_t *fatFilename)
         fileName++;
     }
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < FAT_SHORT_NAME_EXTENSION_LENGTH; i++) {
         if (*fileName == '\0') {
             *fatFilename = ' ';
         } else {
@@ -98,27 +101,27 @@ void fat_convertFileNameToFATStyle(const char *fileName, uint8_t *fatFilename)
 
 bool fat_compareLongFileEntry(const char *fileName, fatLfnDirectoryEntry_t *entry)
 {
-    unsigned order = (uint8_t)entry->fileName[0] & 0x1F;
-    if (!order || order > 20 || entry->lfnAlwaysZero || entry->entryType ||
+    unsigned order = (uint8_t)entry->fileName[0] & FAT_LFN_ORDINAL_MASK;
+    if (!order || order > FAT_LFN_MAX_ENTRIES || entry->lfnAlwaysZero || entry->entryType ||
         entry->attrib != FAT_FILE_ATTRIBUTE_LONGNAME) {
         return false;
     }
-    static const uint8_t offsets[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+    static const uint8_t offsets[FAT_LFN_UNITS_PER_ENTRY] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
     const uint8_t *raw = (const uint8_t *)entry;
     size_t length = strlen(fileName);
-    unsigned start = (order - 1) * 13;
-    for (unsigned n = 0; n < 13; n++) {
+    unsigned start = (order - 1) * FAT_LFN_UNITS_PER_ENTRY;
+    for (unsigned n = 0; n < FAT_LFN_UNITS_PER_ENTRY; n++) {
         uint16_t ch = raw[offsets[n]] | ((uint16_t)raw[offsets[n] + 1] << 8);
         unsigned index = start + n;
         if (index < length) {
             if (fat_unicodeToUpperCase(ch) != fat_unicodeToUpperCase((uint8_t)fileName[index])) {
                 return false;
             }
-        } else if (ch != (index == length ? 0 : 0xFFFF)) {
+        } else if (ch != (index == length ? 0 : FAT_LFN_PADDING_UNIT)) {
             return false;
         }
     }
-    return !(entry->fileName[0] & FAT_LONG_FILENAME_ENTRY) || length <= start + 13;
+    return !(entry->fileName[0] & FAT_LONG_FILENAME_ENTRY) || length <= start + FAT_LFN_UNITS_PER_ENTRY;
 }
 
 uint8_t fat_createCheckSum(const char *fileName)
@@ -126,7 +129,7 @@ uint8_t fat_createCheckSum(const char *fileName)
     int i;
     uint8_t sum;
 
-    for (i = sum = 0; i < 11; i++) { /* Calculate sum of fileName */
+    for (i = sum = 0; i < FAT_FILENAME_LENGTH; i++) { /* Calculate sum of fileName */
         sum = ((sum & 1) ? 0x80 : 0) + (sum >> 1) + (uint8_t)fileName[i];
     }
     return sum;
@@ -148,7 +151,7 @@ uint16_t exFat_entrySetChecksum(const uint8_t *entries, unsigned int size)
 {
     uint16_t sum = 0;
     for (unsigned int i = 0; i < size; i++) {
-        if (i != 2 && i != 3) {
+        if (i != EXFAT_ENTRY_CHECKSUM_LOW_OFFSET && i != EXFAT_ENTRY_CHECKSUM_HIGH_OFFSET) {
             sum = ((sum >> 1) | (sum << 15)) + entries[i];
         }
     }
@@ -238,9 +241,11 @@ uint16_t fat_unicodeToUpperCase(uint16_t uni)
         0x0000 /* EOT */
     };
 
-    if (uni < 0x10000) { /* Is it in BMP? */
+    // Compressed table blocks store a command in the high byte and a run
+    // length in the low byte. The two tables split the BMP at U+1000.
+    if (uni < FAT_UTF16_CODEPOINT_COUNT) { /* Is it in BMP? */
         uc = (uint16_t)uni;
-        mapping = uc < 0x1000 ? cvt1 : cvt2;
+        mapping = uc < FAT_UNICODE_TABLE_SPLIT ? cvt1 : cvt2;
         for (;;) {
             bc = *mapping++; /* Get the block base */
             if (bc == 0 || uc < bc) {
@@ -296,12 +301,12 @@ void fat_convertLongFileNameToFATStyle(const char *fileName, uint8_t *fatFilenam
     // A candidate alias. The directory creation code must resolve collisions before use.
     fat_convertFileNameToFATStyle(fileName, fatFilename);
     unsigned int n = 0;
-    while (n < 6 && fatFilename[n] != ' ') {
+    while (n < FAT_ALIAS_PREFIX_LENGTH && fatFilename[n] != ' ') {
         n++;
     }
     fatFilename[n++] = '~';
     fatFilename[n++] = '1';
-    while (n < 8) {
+    while (n < FAT_SHORT_NAME_BASE_LENGTH) {
         fatFilename[n++] = ' ';
     }
 }

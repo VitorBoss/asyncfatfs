@@ -73,8 +73,10 @@ alias; Unicode API encoding is outside the current scope.
 Creation generates collision-checked numeric aliases when required, flushes LFN entries before publishing
 the short entry, and preserves the following directory end marker. Deletion makes the short entry durable
 before releasing its attached LFN slots. Rename uses the existing asynchronous copy/publish/delete flow.
-FAT32 with LFN now enables the metadata journal described below. FAT16 and builds with the FAT32
-journal disabled retain ordering barriers without atomic multi-sector recovery. Existing 8.3 names and the raw `afatfs_findNext` interface remain supported;
+The optional metadata journal is disabled by default for both exFAT and FAT32.
+Define `AFATFS_ENABLE_JOURNAL` to enable both together; LFN does not enable it implicitly.
+FAT16 and builds without this option retain ordering barriers without atomic multi-sector recovery.
+Existing 8.3 names and the raw `afatfs_findNext` interface remain supported;
 use `afatfs_readdir`/`afatfs_findnext` for assembled long names.
 
 `afatfs_fstat` may yield while reading a long name. Retain the same output object until it completes;
@@ -155,9 +157,14 @@ tail through the existing physical-size directory update policy.
 
 #### FAT32 Metadata Journal
 
-`ASYNCFS_ENABLE_LFN` enables the FAT32 journal by default; define `AFATFS_DISABLE_FAT_JOURNAL` to
-retain the smaller implementation without persistent recovery. FAT16 remains unjournaled. exFAT
-remains disabled by default and retains its journal when explicitly enabled.
+`AFATFS_ENABLE_JOURNAL` is the single opt-in switch for exFAT and FAT32 journals.
+It is disabled by default and is independent of `ASYNCFS_ENABLE_LFN` and
+`ASYNCFS_ENABLE_EXFAT`. FAT16 remains unjournaled. The legacy
+`AFATFS_DISABLE_FAT_JOURNAL` compatibility flag now disables the unified option.
+Without journaling, flush/fsync and backend durability acknowledgments still apply,
+but there is no undo/replay or atomic metadata recovery. Clean exFAT mounts set the
+dirty marker and clear it after a clean shutdown; already-dirty exFAT volumes remain
+read-only instead of being recovered. Existing journal files are not deleted.
 
 The first clean FAT32 mount reserves a contiguous hidden/system/read-only `AFATFS.JNL` file. Its
 capacity is `2 * fatSectors + 64` distinct metadata sectors, stored as two alternating header sectors

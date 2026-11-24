@@ -15,7 +15,9 @@
 //#define AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT 2 // Requires the optional read-session backend API.
 //#define AFATFS_READ_SESSION_QUERY 1 // Optional pure query; avoids rescanning an already accepted read extent.
 //#define AFATFS_USE_FREEFILE
-//#define ASYNCFS_ENABLE_EXFAT
+#define ASYNCFS_ENABLE_EXFAT
+// Optional undo/recovery journals for exFAT and FAT32 together; off by default.
+//#define AFATFS_ENABLE_JOURNAL
 //#define ASYNCFS_ENABLE_LBA64 // Reserved: requires widening the backend and public APIs.
 //#define ASYNCFS_ENABLE_LFN
 //#define ASYNCFS_ENABLE_FATFS_API 1
@@ -30,16 +32,28 @@
 #endif
 
 // Optional features opt in explicitly; command-line definitions also work.
+#ifdef AFATFS_DISABLE_FAT_JOURNAL
+// Compatibility with old no-journal profiles: the unified option disables both.
+#undef AFATFS_ENABLE_JOURNAL
+#endif
 #ifndef ASYNCFS_ENABLE_FATFS_API
 #define ASYNCFS_ENABLE_FATFS_API 0
 #endif
+
+// Fixed implementation bounds, separate from the selected batch/window sizes.
+// Larger requested batches would change the validated cache/persistence profile.
+// A small-write collection must fit inside one 128-entry FAT32 sector.
+#define AFATFS_MAX_REQUESTED_BATCH_CLUSTERS 8
+#define AFATFS_MAX_SMALL_WRITE_WINDOW_CLUSTERS 128
+// A one-block session is not multiblock I/O; retain the existing rejection.
+#define AFATFS_MIN_READ_SESSION_BLOCKS 2
 
 // Native FAT32: batch only clusters covered by the current write request.
 // One disables batching; dirty-volume recovery remains available for previous sessions.
 #ifndef AFATFS_REQUESTED_BATCH_CLUSTERS
 #define AFATFS_REQUESTED_BATCH_CLUSTERS 8
 #endif
-#if AFATFS_REQUESTED_BATCH_CLUSTERS < 1 || AFATFS_REQUESTED_BATCH_CLUSTERS > 8
+#if AFATFS_REQUESTED_BATCH_CLUSTERS < 1 || AFATFS_REQUESTED_BATCH_CLUSTERS > AFATFS_MAX_REQUESTED_BATCH_CLUSTERS
 #error "AFATFS_REQUESTED_BATCH_CLUSTERS must be between 1 and 8."
 #endif
 
@@ -47,11 +61,13 @@
 #ifndef AFATFS_SMALL_WRITE_WINDOW_CLUSTERS
 #define AFATFS_SMALL_WRITE_WINDOW_CLUSTERS 16
 #endif
-#if AFATFS_SMALL_WRITE_WINDOW_CLUSTERS < 0 || AFATFS_SMALL_WRITE_WINDOW_CLUSTERS > 128
+#if AFATFS_SMALL_WRITE_WINDOW_CLUSTERS < 0 ||                                                                          \
+    AFATFS_SMALL_WRITE_WINDOW_CLUSTERS > AFATFS_MAX_SMALL_WRITE_WINDOW_CLUSTERS
 #error "AFATFS_SMALL_WRITE_WINDOW_CLUSTERS must be between 0 and 128."
 #endif
 
-#if defined(AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT) && AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT < 2
+#if defined(AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT) &&                                                                   \
+    AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT < AFATFS_MIN_READ_SESSION_BLOCKS
 #error "AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT must be at least 2."
 #endif
 

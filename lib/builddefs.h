@@ -1,6 +1,9 @@
 #ifndef BUILD_DEFS_H
 #define BUILD_DEFS_H
 
+// Preserve the existing sentinel for unavailable compiler date/time fields.
+#define BUILD_UNKNOWN_COMPONENT 99
+
 // Example of __DATE__ string: "Jul 27 2012"
 // Example of __TIME__ string: "21:06:19"
 
@@ -35,7 +38,7 @@
             : (BUILD_MONTH_IS_OCT) ? 10                                                                                \
             : (BUILD_MONTH_IS_NOV) ? 11                                                                                \
             : (BUILD_MONTH_IS_DEC) ? 12                                                                                \
-                                   : /* error default */ 99)
+                                   : /* error default */ BUILD_UNKNOWN_COMPONENT)
 
 #define COMPUTE_BUILD_HOUR ((__TIME__[0] - '0') * 10 + __TIME__[1] - '0')
 #define COMPUTE_BUILD_MIN ((__TIME__[3] - '0') * 10 + __TIME__[4] - '0')
@@ -43,14 +46,14 @@
 
 #define BUILD_DATE_IS_BAD (__DATE__[0] == '?')
 
-#define BUILD_YEAR ((BUILD_DATE_IS_BAD) ? 99 : COMPUTE_BUILD_YEAR)
-#define BUILD_MONTH ((BUILD_DATE_IS_BAD) ? 99 : COMPUTE_BUILD_MONTH)
-#define BUILD_DAY ((BUILD_DATE_IS_BAD) ? 99 : COMPUTE_BUILD_DAY)
+#define BUILD_YEAR ((BUILD_DATE_IS_BAD) ? BUILD_UNKNOWN_COMPONENT : COMPUTE_BUILD_YEAR)
+#define BUILD_MONTH ((BUILD_DATE_IS_BAD) ? BUILD_UNKNOWN_COMPONENT : COMPUTE_BUILD_MONTH)
+#define BUILD_DAY ((BUILD_DATE_IS_BAD) ? BUILD_UNKNOWN_COMPONENT : COMPUTE_BUILD_DAY)
 
 #define BUILD_TIME_IS_BAD (__TIME__[0] == '?')
 
-#define BUILD_HOUR ((BUILD_TIME_IS_BAD) ? 99 : COMPUTE_BUILD_HOUR)
-#define BUILD_MIN ((BUILD_TIME_IS_BAD) ? 99 : COMPUTE_BUILD_MIN)
-#define BUILD_SEC ((BUILD_TIME_IS_BAD) ? 99 : COMPUTE_BUILD_SEC)
+#define BUILD_HOUR ((BUILD_TIME_IS_BAD) ? BUILD_UNKNOWN_COMPONENT : COMPUTE_BUILD_HOUR)
+#define BUILD_MIN ((BUILD_TIME_IS_BAD) ? BUILD_UNKNOWN_COMPONENT : COMPUTE_BUILD_MIN)
+#define BUILD_SEC ((BUILD_TIME_IS_BAD) ? BUILD_UNKNOWN_COMPONENT : COMPUTE_BUILD_SEC)
 
 #endif // BUILD_DEFS_H
