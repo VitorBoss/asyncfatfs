@@ -1,0 +1,17 @@
+--- a/standalone/spi/isr_spi3.s
++++ b/standalone/spi/isr_spi3.s
+@@ -24,6 +24,14 @@
+ 	pushh	4							; Save W0 to W3 onto stack
+ 
+ 	bclr	IFS5,#SPI3IF				;clear interrupt flag
++	btss	SPI3STAT,#SPIROV
++	bra		SPI3_no_overrun
++	mov		SPI3BUF,W0				; Drain the failed word, never publish success
++	bset	_SPI3_flags,#1			; Latched error for the async C port
++	bclr	_SPI3_flags,#0			; SPI_BSY
++	bclr	SPI3STAT,#SPIROV
++	bra		__SPI3Interrupt_return
++SPI3_no_overrun:
+ 	bclr	SPI3STAT,#SPIROV			;Clear overflow flag
+ 
+ 	mov		#_SPI3_data_size,W1

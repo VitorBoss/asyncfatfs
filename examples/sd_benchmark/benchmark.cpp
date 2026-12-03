@@ -54,12 +54,19 @@ struct Latencies {
     uint32_t samples;
 };
 
+#ifdef AFATFS_DEBUG
+static void printBackendFailure();
+#endif
+
 static void haltBenchmark(const __FlashStringHelper *message)
 {
     Serial.print(F("ERROR: "));
     Serial.println(message);
     Serial.print(F("filesystem error="));
     Serial.println(static_cast<unsigned>(afatfs_getLastError()));
+#ifdef AFATFS_DEBUG
+    printBackendFailure();
+#endif
     // Do not force an unmount or claim that failed/pending writes are durable.
     for (;;) {
         delay(1000);
@@ -177,154 +184,7 @@ static uint8_t patternByte(uint32_t position)
     return static_cast<uint8_t>('A' + position % 26);
 }
 
-#ifdef AFATFS_DEBUG
-// One diagnostic request per write pass. All counters live on the caller's stack.
-enum DiagnosticPhase {
-    diagnosticOther = 0,
-    diagnosticCardWaiting = 1,
-    diagnosticMetadataPending = 2,
-    diagnosticOverlap = diagnosticCardWaiting | diagnosticMetadataPending,
-    diagnosticPhaseCount = 4,
-    diagnosticPhaseShift = 2
-};
-
-struct WriteDiagnostic {
-    uint32_t intervals[diagnosticPhaseCount];
-    uint32_t requestTime;
-    uint32_t phaseTime[AFATFS_WRITE_PHASE_COUNT];
-};
-
-static_assert(AFATFS_WRITE_PHASE_COUNT <= 64, "Diagnostic phase and two flags must fit one byte.");
-
-#define BENCH_DIAGNOSTIC_OFFSET (3UL * 1024UL * 1024UL)
-
-static uint8_t diagnosticFlags()
-{
-    return static_cast<uint8_t>((benchmarkWaitingForCard() ? diagnosticCardWaiting : diagnosticOther) |
-        (afatfs_metadataOperationPending(benchmarkFile) ? diagnosticMetadataPending : diagnosticOther) |
-        (afatfs_writeDiagnosticPhase(benchmarkFile) << diagnosticPhaseShift));
-}
-
-static void sampleDiagnostic(WriteDiagnostic *diagnostic, uint32_t *timestamp, uint8_t *flags)
-{
-    uint32_t now = micros();
-    uint32_t elapsed = static_cast<uint32_t>(now - *timestamp);
-    diagnostic->intervals[*flags & diagnosticOverlap] += elapsed;
-    diagnostic->phaseTime[*flags >> diagnosticPhaseShift] += elapsed;
-    *timestamp = now;
-    *flags = diagnosticFlags();
-}
-
-static const __FlashStringHelper *writePhaseName(uint8_t phase)
-{
-    switch (phase) {
-        case AFATFS_WRITE_PHASE_NONE:
-            return F("no_metadata_phase");
-        case AFATFS_WRITE_PHASE_FILE_OPERATION:
-            return F("file.operation");
-        case AFATFS_WRITE_PHASE_FAT_CURSOR:
-            return F("file.fat_cursor");
-        case AFATFS_WRITE_PHASE_ALLOC_FIND:
-            return F("allocation.find_free");
-        case AFATFS_WRITE_PHASE_FIND_BITMAP_SCAN:
-            return F("allocation.find_free.bitmap_scan");
-        case AFATFS_WRITE_PHASE_FIND_CACHE_PRESSURE:
-            return F("allocation.find_free.cache_pressure");
-        case AFATFS_WRITE_PHASE_FIND_CACHE_FLUSH:
-            return F("allocation.find_free.cache_flush");
-        case AFATFS_WRITE_PHASE_FIND_BITMAP_READ:
-            return F("allocation.find_free.bitmap_read");
-        case AFATFS_WRITE_PHASE_FIND_BITMAP_CHAIN:
-            return F("allocation.find_free.bitmap_chain");
-        case AFATFS_WRITE_PHASE_ALLOC_BITMAP:
-            return F("allocation.bitmap");
-        case AFATFS_WRITE_PHASE_ALLOC_CONVERT_CHAIN:
-            return F("allocation.convert_chain");
-        case AFATFS_WRITE_PHASE_ALLOC_ZERO_DIRECTORY:
-            return F("allocation.zero_directory");
-        case AFATFS_WRITE_PHASE_ALLOC_FAT_DURABLE:
-            return F("allocation.wait_fat_durable");
-        case AFATFS_WRITE_PHASE_ALLOC_BITMAP_DURABLE:
-            return F("allocation.wait_bitmap_durable");
-        case AFATFS_WRITE_PHASE_ALLOC_UPDATE_FAT1:
-            return F("allocation.update_fat1");
-        case AFATFS_WRITE_PHASE_ALLOC_NEW_CLUSTER_DURABLE:
-            return F("allocation.wait_new_cluster_durable");
-        case AFATFS_WRITE_PHASE_ALLOC_UPDATE_FAT2:
-            return F("allocation.update_fat2");
-        case AFATFS_WRITE_PHASE_ALLOC_UPDATE_DIRECTORY:
-            return F("allocation.update_directory");
-        case AFATFS_WRITE_PHASE_ALLOC_COMPLETE:
-            return F("allocation.complete");
-        case AFATFS_WRITE_PHASE_ALLOC_FAILURE:
-            return F("allocation.failure");
-        case AFATFS_WRITE_PHASE_ALLOC_BATCH_FIND:
-            return F("allocation.batch_find");
-        case AFATFS_WRITE_PHASE_ALLOC_BATCH_LINKS:
-            return F("allocation.batch_links");
-        case AFATFS_WRITE_PHASE_ALLOC_BATCH_DURABLE:
-            return F("allocation.batch_wait_durable");
-        case AFATFS_WRITE_PHASE_ALLOC_COLLECT:
-            return F("allocation.collect");
-        case AFATFS_WRITE_PHASE_SUPERCLUSTER_SETUP:
-            return F("supercluster.setup");
-        case AFATFS_WRITE_PHASE_SUPERCLUSTER_FAT:
-            return F("supercluster.update_fat");
-        case AFATFS_WRITE_PHASE_SUPERCLUSTER_DIRECTORY:
-            return F("supercluster.update_directory");
-        case AFATFS_WRITE_PHASE_JOURNAL_START:
-            return F("journal.start");
-        case AFATFS_WRITE_PHASE_JOURNAL_INDEX_READ:
-            return F("journal.index_read");
-        case AFATFS_WRITE_PHASE_JOURNAL_IMAGE_WRITE:
-            return F("journal.image_write");
-        case AFATFS_WRITE_PHASE_JOURNAL_RECORD_WRITE:
-            return F("journal.record_write");
-        case AFATFS_WRITE_PHASE_JOURNAL_RECORD_HEADER:
-            return F("journal.record_header");
-        case AFATFS_WRITE_PHASE_JOURNAL_CAPTURE_DONE:
-            return F("journal.capture_done");
-        case AFATFS_WRITE_PHASE_JOURNAL_COMMIT:
-            return F("journal.commit");
-        case AFATFS_WRITE_PHASE_JOURNAL_ERROR:
-            return F("journal.error");
-        default:
-            return F("unknown");
-    }
-}
-
-static void printWritePhases(const WriteDiagnostic *diagnostic)
-{
-    uint32_t findTotal = diagnostic->phaseTime[AFATFS_WRITE_PHASE_FIND_BITMAP_SCAN] +
-        diagnostic->phaseTime[AFATFS_WRITE_PHASE_FIND_CACHE_PRESSURE] +
-        diagnostic->phaseTime[AFATFS_WRITE_PHASE_FIND_CACHE_FLUSH] +
-        diagnostic->phaseTime[AFATFS_WRITE_PHASE_FIND_BITMAP_READ] +
-        diagnostic->phaseTime[AFATFS_WRITE_PHASE_FIND_BITMAP_CHAIN];
-    if (findTotal) {
-        Serial.print(F("Find-free detail total: observed_us="));
-        Serial.println(findTotal);
-    }
-    uint8_t dominant = AFATFS_WRITE_PHASE_NONE;
-    for (uint8_t phase = 0; phase < AFATFS_WRITE_PHASE_COUNT; phase++) {
-        if (!diagnostic->phaseTime[phase]) {
-            continue;
-        }
-        Serial.print(F("Write phase: "));
-        Serial.print(writePhaseName(phase));
-        Serial.print(F(", observed_us="));
-        Serial.println(diagnostic->phaseTime[phase]);
-        if (phase != AFATFS_WRITE_PHASE_NONE &&
-            (dominant == AFATFS_WRITE_PHASE_NONE || diagnostic->phaseTime[phase] > diagnostic->phaseTime[dominant])) {
-            dominant = phase;
-        }
-    }
-    Serial.print(F("Dominant metadata phase: "));
-    Serial.print(writePhaseName(dominant));
-    Serial.print(F(", observed_us="));
-    Serial.println(dominant == AFATFS_WRITE_PHASE_NONE ? 0 : diagnostic->phaseTime[dominant]);
-}
-
-#endif
+#include "benchmark_trace.inc"
 
 #ifdef AFATFS_DEBUG
 static void transferRequest(bool writing, WriteDiagnostic *diagnostic = nullptr)
@@ -413,7 +273,13 @@ static void runPass(bool writing)
     Latencies latencies = {0, UINT32_MAX, 0, 0};
 #ifdef AFATFS_DEBUG
     WriteDiagnostic diagnostic = {};
-    uint32_t maximumWriteIndex = UINT32_MAX;
+    uint32_t maximumRequestIndex = UINT32_MAX;
+    if (writing) {
+        afatfs_findTraceBegin();
+        benchmarkWriteTraceBegin();
+    } else {
+        benchmarkReadTraceBegin();
+    }
 #endif
     bool skipping = BENCH_SKIP_FIRST_LATENCY;
     uint32_t started = millis();
@@ -423,8 +289,14 @@ static void runPass(bool writing)
         }
         uint32_t timestamp = micros();
 #ifdef AFATFS_DEBUG
+        if (writing && request == BENCH_DIAGNOSTIC_OFFSET / BENCH_BUFFER_SIZE) {
+            afatfs_findTraceCapture(true);
+        }
         transferRequest(writing,
             writing && request == BENCH_DIAGNOSTIC_OFFSET / BENCH_BUFFER_SIZE ? &diagnostic : nullptr);
+        if (writing && request == BENCH_DIAGNOSTIC_OFFSET / BENCH_BUFFER_SIZE) {
+            afatfs_findTraceCapture(false);
+        }
 #else
         transferRequest(writing);
 #endif
@@ -439,8 +311,8 @@ static void runPass(bool writing)
             skipping = writing && (request + 1) * BENCH_BUFFER_SIZE < FAT_SUPPORTED_SECTOR_SIZE;
         } else {
 #ifdef AFATFS_DEBUG
-            if (writing && (!latencies.samples || elapsed > latencies.maximum)) {
-                maximumWriteIndex = request;
+            if (!latencies.samples || elapsed > latencies.maximum) {
+                maximumRequestIndex = request;
             }
 #endif
             recordLatency(&latencies, elapsed);
@@ -470,18 +342,25 @@ static void runPass(bool writing)
     if (size != transferBytes) {
         haltBenchmark(F("file size mismatch"));
     }
+#ifdef AFATFS_DEBUG
+    if (writing) {
+        benchmarkWriteTraceEnd();
+    } else {
+        benchmarkReadTraceEnd();
+    }
+#endif
     printResult(elapsed, &latencies);
 #ifdef AFATFS_DEBUG
     if (writing) {
-        if (maximumWriteIndex == UINT32_MAX) {
+        if (maximumRequestIndex == UINT32_MAX) {
             Serial.println(F("Max write latency: no measured samples"));
         } else {
             // Every request completes its full buffer. Derive the starting file
             // position without another stored counter or a filesystem query.
             Serial.print(F("Max write latency: index="));
-            Serial.print(maximumWriteIndex);
+            Serial.print(maximumRequestIndex);
             Serial.print(F(", offset="));
-            Serial.print(maximumWriteIndex * BENCH_BUFFER_SIZE);
+            Serial.print(maximumRequestIndex * BENCH_BUFFER_SIZE);
             Serial.println(F(" bytes (index and offset are zero-based)"));
         }
         if (BENCH_DIAGNOSTIC_OFFSET / BENCH_BUFFER_SIZE < requestCount) {
@@ -503,6 +382,11 @@ static void runPass(bool writing)
         } else {
             Serial.println(F("Write diagnostic: 3 MiB is outside this pass"));
         }
+        printFindTrace();
+        printWriteSpiTrace();
+    } else {
+        printReadMaximum(maximumRequestIndex);
+        printReadSpiTrace();
     }
 #endif
 }
@@ -620,7 +504,6 @@ void benchmarkSetup()
     delay(1000);
     Serial.println(F("AsyncFatFS benchmark: replaces BENCH.DAT on the mounted card."));
     Serial.println(F("Write latency = buffer acceptance; write speed includes final fsync."));
-    Serial.println(F("Type any character to start"));
 }
 
 void benchmarkLoop()

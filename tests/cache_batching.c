@@ -125,7 +125,8 @@ static void batchDrain(void)
 static void batchPrepare(uint32_t block, unsigned value, bool locked)
 {
     uint8_t *buffer;
-    assert(afatfs_cacheSector(block, &buffer, AFATFS_CACHE_WRITE | (locked ? AFATFS_CACHE_LOCK : 0), 0) ==
+    assert(afatfs_cacheSector(block, &buffer,
+               AFATFS_CACHE_WRITE | AFATFS_CACHE_PAYLOAD | (locked ? AFATFS_CACHE_LOCK : 0), 0) ==
         AFATFS_OPERATION_SUCCESS);
     memset(buffer, value, SECTOR);
 }

@@ -120,18 +120,21 @@ bool sdcard_poll();
  *
  * The multi-block write will be aborted automatically when writing to a non-consecutive address, or by performing a
  * read. You can abort it manually by calling sdcard_endWriteBlocks().
+ * blockCount is a batch/pre-erase hint, not a hard session limit. Backends may
+ * continue across later contiguous batches until a barrier or conflicting I/O.
  *
  * If you don't want to implement this feature, remove the define AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT in asyncfatfs.c.
  *
  * Returns:
- *     SDCARD_OPERATION_SUCCESS     - Multi-block write has been queued
+ *     SDCARD_OPERATION_SUCCESS     - Multi-block write is ready to accept blocks
+ *     SDCARD_OPERATION_IN_PROGRESS - Session setup is pending; poll and retry before writing
  *     SDCARD_OPERATION_BUSY        - The card is already busy and cannot accept your write
  *     SDCARD_OPERATION_FAILURE     - A fatal error occured, card will be reset
  */
 sdcardOperationStatus_e sdcard_beginWriteBlocks(uint32_t blockIndex, uint32_t blockCount);
 
 /**
- * Abort a multiple-block write early (before all the `blockCount` blocks had been written).
+ * End a multiple-block write, including one continuing beyond its batch hint.
  *
  * If you don't want to implement this feature, remove the define AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT in asyncfatfs.c.
  *

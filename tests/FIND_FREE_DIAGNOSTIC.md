@@ -1,5 +1,9 @@
 # Detailed exFAT allocation-search observations
 
+The later [event trace](FIND_FREE_TRACE.md) adds optional study storage under
+AFATFS_DEBUG, with the user's debug RAM/stack limits explicitly lifted. The
+no-extra-storage measurements below describe the earlier sampled-phase version.
+
 With `AFATFS_DEBUG`, the existing 3-MiB write diagnostic now subdivides
 `allocation.find_free` using the current search cursor and cache ownership:
 

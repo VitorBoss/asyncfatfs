@@ -23,11 +23,109 @@ uma vez e um caractere recebido pela serial inicia outra execução. Cada execu�
 cria ou substitui **BENCH.DAT**, no diretório raiz do cartão já formatado.
 
 Os ambientes `STM32F446RE` e `STM32F407VE` também correspondem às placas do
-projeto original. O adaptador `stm32_spi_port.c` usa diretamente a API C
-`spi_init`/`spi_transfer` do core STM32, que também é usada por `SPIClass`.
-Mantém os mesmos pinos e os clocks de 400 kHz/20 MHz, configurados somente
-no início e na conclusão da inicialização. Não há objeto `SPIClass` nem
-chamadas a `beginTransaction`/`endTransaction` no driver.
+projeto original. O adaptador C++ `stm32_spi_port.cpp` usa `SPI.h` e configura
+o objeto SPIClass do core nos pinos abaixo. No STM32F4, as transferências usam HAL por interrupção
+(`HAL_SPI_Transmit_IT`/`HAL_SPI_TransmitReceive_IT`) e `SPI2_IRQHandler`.
+Os callbacks sinalizam conclusão/erro; o próximo `poll()` interpreta a resposta,
+valida CRC e avança o protocolo. CS permanece ativo durante CMD18/CMD25.
+`xchg_spi()` usa `SPIClass::transfer()` de forma síncrona para as trocas de um
+byte. Nos buffers, a interrupção de RX consome o elemento e despacha o próximo
+TX, mantendo um único elemento em trânsito sem uma IRQ TXE separada. O primeiro
+TX e o fechamento seguem pelo HAL.
+O RX dummy com comprimento par e buffer alinhado usa elementos HAL de 16 bits:
+dois bytes por atendimento, com um único elemento em trânsito. O poll normaliza
+a ordem dos bytes e restaura 8 bits antes do CRC e das trocas de controle.
+O TX de setores também usa 16 bits: cada par é invertido somente no valor
+escrito em DR, preservando a ordem no fio e o buffer original, inclusive quando
+desalinhado. Cada RX é drenado antes do próximo TX; o último RX termina pelo
+HAL em um campo de 16 bits já existente no workspace. O poll restaura 8 bits
+sem normalizar esse descarte. São 257 interrupções por setor, contra 513 antes.
+O dispatcher atende diretamente os 255 RX intermediários do setor TX de
+16 bits, sem passar pelo dispatcher HAL. Primeira transmissão, último RX e
+erros OVR/MODF/FRE continuam pelo HAL; RXNEIE deve estar habilitado para o
+caminho direto. Permanecem duas passagens HAL por setor e uma palavra em voo.
+No RX dummy de 16 bits, somente o ponteiro RX avança por palavra; o ponteiro TX
+marca o último destino. Os contadores e o ponteiro TX são restaurados antes do
+último RX voltar ao HAL; TXE permanece mascarado entre esses pontos. O envio
+inicial gera `0xFFFF` diretamente, sem preencher o buffer RX previamente.
+O diagnóstico de erro deriva os restantes dos ponteiros durante esse intervalo.
+RX desalinhado, tamanhos ímpares, comandos e full duplex explícito usam 8 bits.
+Todos os ports usam transferências grandes assíncronas, inclusive no XC16.
+Mantém os mesmos pinos e os clocks solicitados de 400 kHz/20 MHz.
+`SD_SPI` referencia o objeto `SPI` existente do core, evitando uma segunda
+instância. Ao adquirir uma nova transação, antes de selecionar o cartão,
+`sdcardSpi_acquire()` restaura clock, modo 0, MSB-first e controles de 8 bits.
+`beginTransaction()` e a restauração HAL ocorrem apenas nessa aquisição;
+não há `endTransaction()` nem restauração por lote dentro de CMD18/CMD25.
+O SPIClass mantém configurações em cache, por isso o HAL reaplica os campos
+mesmo se outro objeto SPI tiver alterado o periférico. O divisor considera
+o clock APB1 atual do SPI2, sem guardar configurações adicionais em RAM.
+O HAL utiliza o handle obtido por `SD_SPI.getHandle()`.
+
+`diskio.c` foi copiado do arquivo dsPIC fornecido e adaptado sobre essa base,
+preservando a ordem das rotinas originais compatíveis com a API da biblioteca.
+Comandos, inicialização, CSD, etapas de bloco, CRC e todas as continuações do
+protocolo ficam no próprio C, incluindo `sdcard_receiveDataBlock` e
+`sdcard_sendDataBlockBegin/Finish`. Não há include auxiliar para estados
+assíncronos. `stm32_spi_port.cpp` concentra o transporte SPI/HAL e a ISR.
+Os antigos `diskio_async.inc`, `diskio_csd.inc`, `stm32_spi_interrupt.inc` e
+`stm32_spi_settings.inc` foram removidos. Somente os diagnósticos continuam
+separados, conforme a organização solicitada para AFATFS_DEBUG.
+`xmit_spi_multi` e `rcvr_spi_multi` submetem e retornam no STM32, como
+`SPI3_write/read`: o buffer continua válido até `sdcardSpi_transferStatus()`
+confirmar a conclusão. RX e TX de payload usam uma operação de 512 bytes.
+Na escrita, a ISR drena e descarta o RX antes de iniciar o próximo byte,
+sem alterar o buffer TX. O último RX fecha pelo HAL; os polls validam CRC e
+persistência antes do callback da biblioteca. A adaptação está documentada em
+`tests/DSPIC_SPI_CONTRACT.md`.
+O workspace do protocolo fica separado do objeto SPIClass; a inicialização
+recebe CSD no prefixo da operação, ainda ocioso nesse momento.
+Não há novo buffer de setor. O firmware deve chamar `sdcard_poll()` regularmente
+e manter as interrupções habilitadas durante a execução do driver.
+
+Neste SDK, a migração para SPIClass passa o estado do port de 108 para 140 bytes
+(120 do objeto do core e 20 do workspace). A RAM da biblioteca e seu cache de
+oito setores permanecem iguais. Veja `tests/SPI_CLASS.md` para a comparação.
+O ajuste posterior de IRQs e a troca síncrona de um byte estão em
+`tests/SPI_RX_JOINED.md`.
+A otimização posterior por elementos de 16 bits está em `tests/SPI_RX_WORDS.md`.
+O atendimento direto das palavras RX, mantendo o fechamento HAL, está em
+`tests/SPI_RX_DIRECT.md`.
+O atalho no dispatcher RX intermediário está em `tests/SPI_RX_FAST_DISPATCH.md`.
+A sobreposição do SPI com a atualização do handle está em `tests/SPI_RX_OVERLAP.md`.
+O RX de 512 bytes por operação, com CRC limitado a 256 bytes por poll, está em
+`tests/SPI_RX_SECTOR.md`.
+A passagem conjunta de normalização e CRC, limitada a 256 bytes por poll,
+está em `tests/SPI_RX_FUSED.md`. Nesse modo, `crc_cpu_us` inclui ambos os
+trabalhos; `normalize_us` registra somente a normalização separada no port.
+O encadeamento limitado das transições de leitura está em `tests/READ_POLL_CHAIN.md`.
+As otimizações de busca no cache e cópia do filesystem estão em `tests/READ_CACHE_PATH.md`.
+
+`spiIsBusy()` é consultada antes de iniciar uma transação com o cartão ainda
+não selecionado, incluindo os clocks iniciais de inicialização. Se retornar
+true, o driver mantém o pedido na fila e retorna para tentar no próximo poll.
+A espera pelo barramento não consome o timeout da operação no STM32 assíncrono.
+Sessões CMD18/CMD25 selecionadas, transferências pendentes e os clocks finais
+com CS alto continuam sem essa consulta, até liberar a transação. Um reset pode
+cancelar um comando adiado que ainda não selecionou o cartão, sem aguardar o
+outro dispositivo. O port STM32 retorna true enquanto detém o barramento,
+tem transferência assíncrona ativa, o HAL está ocupado/abortando ou o periférico
+indica BSY. O estado do port cobre também os intervalos entre IRQs, nos quais
+BSY pode cair. RESET/READY/ERROR do HAL isoladamente não significam ocupação.
+Checks futuros dos pinos CS de outros dispositivos podem complementar a consulta.
+
+Os testes em `tests/build/spi-bus-busy/` simulam ocupação maior que os timeouts,
+retomada, cancelamento e continuidade das sessões. As integrações assíncrona e
+síncrona preservam os contadores de I/O; a auditoria STM32 mantém RAM e limite
+conservador de pilha iguais aos anteriores.
+Consulte `tests/SPI_ACQUIRE_SETTINGS.md` para a restauração de parâmetros na
+aquisição e os testes de continuidade de CMD18/CMD25.
+
+Com `AFATFS_DEBUG`, cada passe de leitura imprime o índice/offset da maior
+latência, comandos/blocos CMD17/CMD18/CMD12, tempos SPI/CRC, normalização/retorno
+a 8 bits, esperas por token/parada e sessões CMD18 com histograma e IRQs.
+A saída ocorre depois do CSV, fora da medição. Os registros são limitados e
+os totais preservam as sessões descartadas. Consulte `tests/READ_PASS_TRACE.md`.
 
 | Sinal | Pino STM32 |
 |---|---|
@@ -125,20 +223,42 @@ KB/Sec,usec,usec,usec
 O driver controla o protocolo SD diretamente: CMD0/CMD8/ACMD41/CMD58 para
 inicialização, CSD para capacidade, CMD16 e endereços em bytes para SDSC, e
 endereços em setores para SDHC/SDXC dentro do limite de 32 bits da biblioteca.
-CRC7 é enviado nos comandos e CRC16 é calculado/verificado nos dados.
-Ambos usam lookup tables constantes: 256 bytes para CRC7 e 512 bytes para CRC16.
-No linker padrão STM32, ficam em Flash (`.rodata`), sem consumir RAM estática.
-O recebimento usa TX nulo para gerar bytes 0xFF, sem preencher previamente o buffer.
+RESET envia os 10 bytes `0xFF` com CS alto em uma única transferência
+assíncrona, reutilizando o prefixo ocioso da operação como destino RX.
+Depois de concluída, libera a propriedade lógica do barramento. Na entrada
+de CARD_SET_IDLE, o arbiter comum consulta `spiIsBusy()` e restaura clock de
+inicialização, modo e ordem antes de selecionar o cartão e enviar CMD0.
+Isso cobre outro dispositivo reconfigurando o SPI entre os dois estados.
+O byte CRC/end dos comandos é fixo em `0x95`, válido para CMD0 com argumento
+zero e CMD8 com `0x1AB`. No modo SPI a verificação começa em CRC OFF e o
+driver não habilita CMD59; os demais comandos ignoram esse CRC. Mudar o
+argumento CMD8 ou habilitar CMD59 exige revisar essa escolha.
+CRC16 dos dados é opcional e desativado por padrão, como no original dsPIC.
+Para habilitar, adicione `-DSDCARD_USE_DATA_CRC=1` aos flags da compilação C.
+A opção cobre setores e CSD: calcula o CRC na escrita e valida na leitura.
+Desativada, envia `0xFFFF` na escrita e consome os dois bytes de CRC na leitura
+sem compará-los. A normalização das palavras recebidas continua limitada a
+256 bytes por poll, mesmo sem CRC. A tabela de 512 bytes e seu cálculo só
+entram no binário quando habilitados; no STM32 a tabela fica em Flash.
+Sem CRC, buffers alinhados em quatro bytes normalizam dois pares por acesso
+de 32 bits, usando `REV16` no ARM. Outros alinhamentos mantêm o caminho por
+pares. Produção com CRC mantém a passagem fundida; debug mede normalização
+e CRC separadamente, com a normalização por palavras quando possível.
+Tokens, erros de transporte, timeout, busy e CMD13 continuam sendo verificados.
+Não há mudança na confirmação de persistência ou no cache de oito setores.
+O recebimento solicita TX nulo para gerar bytes 0xFF. O port STM32 prepara
+o próprio buffer RX para o primeiro TX dummy do HAL, sem buffer adicional.
 
-Leituras usam CMD17. Escritas usam CMD24 ou CMD25 para sequências contíguas,
+Leituras usam CMD17 ou CMD18, encerrado por CMD12. Escritas usam CMD24 ou CMD25 para sequências contíguas,
 terminadas pelo token de parada 0xFD. Uma mudança de endereço ou uma leitura
 encerra primeiro a sequência de escrita. O driver não faz pré-apagamento
 especulativo. As sessões opcionais de leitura mantêm limites e consulta de
-sequência usando CMD17, sem leitura antecipada fora do intervalo.
+sequência usando CMD18, sem leitura antecipada fora do intervalo.
 
-O trabalho de dados é dividido em blocos de 256 bytes por `sdcard_poll()`.
-As transferências SPI desses blocos são síncronas; a espera por token e a espera
-de programação avançam por polling com timeout. O buffer de escrita permanece
+O CRC de dados é limitado a 256 bytes por `sdcard_poll()`.
+RX e TX transferem um setor de 512 bytes por operação SPI assíncrona.
+As transferências de buffer terminam por interrupção. A espera por token e a espera de programação
+avançam por polling com timeout. O buffer de escrita permanece
 imutável e retido até o cartão sair de ocupado. A resposta de aceitação de dados,
 sozinha, não libera o callback. O estado R2 é conferido ao terminar uma escrita
 individual ou encerrar uma sequência multibloco.
@@ -161,9 +281,12 @@ Implemente em C as funções de `sdcard_spi_port.h` usando o SPI, CS e temporiza
 da placa XC16. Esse arquivo é a seção de transações dependentes da plataforma do
 `diskio.cpp` original: `xchg_spi`, `xmit_spi_multi`, `rcvr_spi_multi`, seleção,
 clock e controle de inicialização/encerramento do periférico. As transferências
-dessas primitivas são síncronas; a máquina de estados limita cada trecho e as
-esperas pelo cartão são assíncronas. Nenhuma primitiva pode reter o buffer após
-retornar. O adaptador STM32 não deve entrar no projeto XC16.
+grandes devem iniciar e retornar, como `SPI3_write/read` do dsPIC. O port deve
+reter os buffers até `sdcardSpi_transferStatus()` indicar conclusão ou erro,
+atualizado pela interrupção; `sdcardSpi_abortTransfer()` cancela a operação.
+Somente `xchg_spi()` continua síncrono. Forneça o workspace declarado em
+`sdcard_spi_port.h`; os estados do protocolo permanecem em `diskio.c`, sem
+seleção por `SDCARD_SPI_ASYNC`. O adaptador STM32 não deve entrar no projeto XC16.
 
 `sdcardSpi_init()` apenas inicia o processo. Chame `sdcard_poll()` periodicamente
 e aguarde `sdcard_isInitialized()`, verificando `sdcard_isFunctional()` para

@@ -58,6 +58,10 @@ class BenchmarkSerial
     {
         output += reinterpret_cast<const char *>(value);
     }
+    void print(uint8_t value)
+    {
+        print(static_cast<unsigned>(value));
+    }
     template <typename Value> void print(Value value)
     {
         std::ostringstream stream;
@@ -68,6 +72,10 @@ class BenchmarkSerial
     {
         (void)precision;
         print(value);
+    }
+    void println()
+    {
+        output += '\n';
     }
     template <typename Value> void println(Value value)
     {

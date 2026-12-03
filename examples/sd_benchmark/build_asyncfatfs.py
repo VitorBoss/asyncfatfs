@@ -4,12 +4,9 @@ from pathlib import Path
 Import('env')
 
 library = Path(env['PROJECT_DIR']).resolve().parents[1] / 'lib'
-framework = Path(env.PioPlatform().get_package_dir('framework-arduinoststm32'))
-env.Append(CPPPATH=[str(library), str(framework / 'libraries/SPI/src'),
-                   str(framework / 'libraries/SPI/src/utility')])
-# Compile STM32duino's C SPI API directly, without the SPIClass C++ object.
-env.BuildSources('$BUILD_DIR/sdcard-spi', str(framework / 'libraries/SPI/src/utility'),
-                 src_filter=['+<spi_com.c>'])
+env.Append(CPPPATH=[str(library)])
+# The C++ port includes SPI.h. PlatformIO builds the framework SPI library once;
+# compiling SPI.cpp/spi_com.c manually as well would duplicate their symbols.
 objects = env.BuildLibrary('$BUILD_DIR/asyncfatfs', str(library),
                            src_filter=['+<asyncfatfs.c>', '+<fat_standard.c>'])
 env.Append(LIBS=[objects])

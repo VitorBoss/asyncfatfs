@@ -48,7 +48,11 @@ int main(int argumentCount, char **arguments)
     }
     formatLargeClusters();
     mount();
+#ifdef AFATFS_CURSOR_BENCH_UPDATE_MODE
+    afatfsFilePtr_t file = openFile("BENCH.DAT", "w+");
+#else
     afatfsFilePtr_t file = openFile("BENCH.DAT", "w");
+#endif
     assert(file);
     uint8_t payload[2048];
     memset(payload, 0x59, sizeof(payload));

@@ -1,5 +1,9 @@
 # exFAT allocation latency: preserve reusable metadata
 
+This records the initial write-only policy. The subsequent
+[w+ and bitmap-scan change](EXFAT_WPLUS_BITMAP_SCAN.md) extends it to update
+handles and removes per-candidate cache lookup overhead.
+
 The baseline for this experiment already includes the known-tail cursor
 optimization in `EXFAT_CURSOR_OPTIMIZATION.md`. At 3 MiB, its remaining allocation
 search waited for eight payload writes and a bitmap read. The metadata was being
@@ -50,6 +54,11 @@ pass the script's strict reduction checks for target, window, worst request,
 complete write+fsync and reads, with exactly equal write counts.
 
 Actual milliseconds and throughput must be measured again on the STM32/card.
+Subsequent inspection found that the hardware benchmark opens with `w+`, while
+this synthetic workload opens with `w`. The write-only discard hint does not
+cover `w+`; these figures therefore do not establish equal cache behavior for
+the hardware workload. The later FIND_FREE_TRACE.md study records access modes
+and eviction-time state explicitly.
 The fixture counts sector I/O; it does not model SPI wire time or count physical
 CMD25 sessions. No driver, CRC or multiblock protocol code changed.
 

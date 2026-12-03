@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include "asyncfatfs_config.h"
 #include "sdcard_standard.h"
+#include "sdcard_write_trace.h"
+#include "sdcard_read_trace.h"
+#include "sdcard_spi_port.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -42,7 +45,8 @@ typedef enum {
     SDCARD_STATE_WRITE_RESPONSE,
     SDCARD_STATE_WAITING_FOR_WRITE,
     SDCARD_STATE_STOP_WRITE_TOKEN,
-    SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_WRITE
+    SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_WRITE,
+    SDCARD_STATE_BEGIN_MULTIPLE_BLOCK_WRITE
 } sdcardState_e;
 
 typedef struct sdcard_t {
@@ -57,6 +61,7 @@ typedef struct sdcard_t {
     uint32_t numBlocks;
     uint32_t operationStartTime;
     uint32_t multiWriteNextBlock;
+    // Initial batch hint, saturated at zero; zero does not close CMD25.
     uint32_t multiWriteBlocksRemain;
     uint32_t multiReadNextBlock;
     uint32_t multiReadBlocksRemain;
@@ -75,6 +80,8 @@ typedef struct sdcard_t {
     bool multiRead : 1;
     bool readFailed : 1;
     bool versionTwo : 1;
+    // Timer starts only once the queued operation can acquire the bus.
+    bool operationStarted : 1;
 } sdcard_t;
 
 // CID metadata, persistent CSD storage and the unused vtable from the supplied
@@ -86,6 +93,9 @@ extern "C" {
 #endif
 
 extern sdcard_t sdcard;
+void sdcardSpi_preInit(void);
+bool sdcard_isInserted(void);
+sdcardOperationStatus_e sdcard_finishWrites(void);
 bool sdcardSpi_init(void);
 void sdcardSpi_shutdown(void);
 bool sdcard_isFunctional(void);

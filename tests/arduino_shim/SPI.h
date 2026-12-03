@@ -1,4 +1,5 @@
 #pragma once
+#include "../../examples/sd_benchmark/sdcard_standard.h"
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -220,7 +221,7 @@ struct MockSpiCard {
             incoming[dataBytes++] = value;
             if (dataBytes == incoming.size()) {
                 receiving = false;
-                uint16_t expected = checksum(incoming.data(), 512);
+                uint16_t expected = SDCARD_USE_DATA_CRC ? checksum(incoming.data(), 512) : UINT16_MAX;
                 assert(incoming[512] == static_cast<uint8_t>(expected >> 8));
                 assert(incoming[513] == static_cast<uint8_t>(expected));
                 response.push_back(rejectWrite ? 0x0B : 5);

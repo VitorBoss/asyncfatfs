@@ -6,6 +6,10 @@
 #include "asyncfatfs_config.h"
 #include "fat_standard.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct afatfsFile_t *afatfsFilePtr_t;
 
 typedef enum {
@@ -131,6 +135,121 @@ typedef enum {
 } afatfsWriteDiagnosticPhase_e;
 // Pure snapshot; no clock, I/O, counters, state changes or buffer ownership.
 uint8_t afatfs_writeDiagnosticPhase(afatfsFilePtr_t file);
+
+// Counters span a pass. The bounded event log is enabled only around the
+// measured request; overflow is reported rather than silently overwriting it.
+#ifndef AFATFS_FIND_TRACE_EVENT_CAPACITY
+#define AFATFS_FIND_TRACE_EVENT_CAPACITY 128
+#endif
+#if AFATFS_FIND_TRACE_EVENT_CAPACITY < 1 || AFATFS_FIND_TRACE_EVENT_CAPACITY > 65535
+#error "AFATFS_FIND_TRACE_EVENT_CAPACITY must fit the 16-bit event counter"
+#endif
+typedef enum {
+    AFATFS_FIND_TRACE_BITMAP_HIT,
+    AFATFS_FIND_TRACE_BITMAP_MISS,
+    AFATFS_FIND_TRACE_BITMAP_PENDING,
+    AFATFS_FIND_TRACE_BITMAP_EVICT,
+    AFATFS_FIND_TRACE_WRITE,
+    AFATFS_FIND_TRACE_WRITE_COMPLETE,
+    AFATFS_FIND_TRACE_WRITE_FAILED,
+    AFATFS_FIND_TRACE_WRITE_IN_FLIGHT
+} afatfsFindTraceEventType_e;
+typedef enum {
+    AFATFS_FIND_TRACE_REGION_BITMAP,
+    AFATFS_FIND_TRACE_REGION_FAT,
+    AFATFS_FIND_TRACE_REGION_HEAP,
+    AFATFS_FIND_TRACE_REGION_RESERVED,
+    AFATFS_FIND_TRACE_REGION_JOURNAL
+} afatfsFindTraceRegion_e;
+typedef struct {
+    uint32_t sector;
+    uint32_t replacement;
+    uint32_t count;
+    uint8_t type;
+    uint8_t kind;
+} afatfsFindTraceEvent_t;
+#ifndef AFATFS_FIND_TRACE_RANGE_CAPACITY
+#define AFATFS_FIND_TRACE_RANGE_CAPACITY 64
+#endif
+#if AFATFS_FIND_TRACE_RANGE_CAPACITY < 1 || AFATFS_FIND_TRACE_RANGE_CAPACITY > 65535
+#error "AFATFS_FIND_TRACE_RANGE_CAPACITY must fit the 16-bit range counter"
+#endif
+typedef struct {
+    uint32_t firstCluster;
+    uint32_t lastCluster;
+    uint32_t checks;
+    uint32_t bitmapSector;
+    bool allocated : 1;
+} afatfsFindTraceRange_t;
+typedef struct {
+    uint32_t sector;
+    uint32_t accessTimestamp;
+    uint32_t writeTimestamp;
+    uint8_t state;
+    uint8_t retainCount;
+    bool locked : 1;
+    bool discardable : 1;
+    bool bitmap : 1;
+} afatfsFindTraceCache_t;
+typedef struct {
+    uint32_t replacement;
+    uint32_t cacheTimer;
+    uint32_t writerOffset;
+    uint32_t writerCluster;
+    uint16_t dirtyEntries;
+    uint16_t releasedDirty;
+    uint16_t victimIndex;
+    uint8_t requestFlags;
+    afatfsFindTraceCache_t cache[AFATFS_NUM_CACHE_SECTORS];
+    bool flushInProgress : 1;
+    bool writerMatched : 1;
+    bool writerRead : 1;
+    bool writerWrite : 1;
+} afatfsFindTraceEviction_t;
+typedef struct {
+    uint32_t bitmapHits;
+    uint32_t bitmapMisses;
+    uint32_t bitmapPending;
+    uint32_t bitmapEvictions;
+    uint32_t findWrites;
+    uint32_t findWriteCompletions;
+    uint32_t findWriteFailures;
+    uint32_t droppedEvents;
+    uint32_t previousEvictedSector;
+    uint32_t previousReplacementSector;
+    uint32_t searchStartCluster;
+    uint32_t searchHint;
+    uint32_t searchOffset;
+    uint32_t searchPreviousCluster;
+    uint32_t searchCalls;
+    uint32_t searchChecks;
+    uint32_t searchFirstCheckedCluster;
+    uint32_t searchLastCheckedCluster;
+    uint32_t searchMinCluster;
+    uint32_t searchMaxCluster;
+    uint32_t searchOccupiedChecks;
+    uint32_t searchFreeChecks;
+    uint32_t searchPending;
+    uint32_t searchErrors;
+    uint32_t searchFound;
+    uint32_t searchBudgetYields;
+    uint32_t droppedRangeChecks;
+    uint32_t clusterStartSector;
+    uint32_t sectorsPerCluster;
+    uint16_t eventCount;
+    uint16_t rangeCount;
+    afatfsFindTraceEvent_t events[AFATFS_FIND_TRACE_EVENT_CAPACITY];
+    afatfsFindTraceRange_t ranges[AFATFS_FIND_TRACE_RANGE_CAPACITY];
+    afatfsFindTraceEviction_t previousEvictionDetail;
+    afatfsFindTraceEviction_t windowLastEvictionDetail;
+    bool previousEviction : 1;
+    bool windowEviction : 1;
+    bool searchRead : 1;
+    bool searchWrite : 1;
+} afatfsFindTrace_t;
+void afatfs_findTraceBegin(void);
+void afatfs_findTraceCapture(bool enabled);
+const afatfsFindTrace_t *afatfs_findTraceGet(void);
 #endif
 bool afatfs_fGetFileInfo(afatfsFilePtr_t file, fatDirectoryEntry_t **entry);
 bool afatfs_fGetExFatFileInfo(afatfsFilePtr_t file, const exFatFileEntry_t **entry, const exFatStreamEntry_t **stream);
@@ -354,3 +473,7 @@ bool afatfs_fdisk(
     afatfsRequest_t *request, const afatfsPartitionOptions_t *options, afatfsResultCallback_t callback, void *user);
 
 #endif // ASYNCFS_ENABLE_FATFS_API
+
+#ifdef __cplusplus
+}
+#endif

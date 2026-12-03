@@ -186,6 +186,9 @@
 // Increase the retain counter of the cache sector to prevent it from being discarded when in the in-sync state
 #define AFATFS_CACHE_RETAIN 16
 #define AFATFS_CACHE_METADATA 32
+#define AFATFS_CACHE_PAYLOAD 64
+#define AFATFS_CACHE_CONTROL_WRITE 0U
+#define AFATFS_CACHE_PAYLOAD_NO_ERASE_HINT 1U
 
 // Keep the timestamp-sort index array on the stack bounded to eight bytes.
 // Larger caches retain the scan-based write-run search. This implementation
@@ -316,7 +319,9 @@ typedef struct afatfsCacheBlockDescriptor_t {
      * so we will tell the SD-card to pre-erase those blocks.
      *
      * This counter only needs to be set on the first block of a consecutive write (though setting it, appropriately
-     * decreased, on the subsequent blocks won't hurt).
+     * decreased, on the subsequent blocks won't hurt). Zero conservatively
+     * identifies a control/metadata write; one identifies payload without a
+     * pre-erase hint. MAX(ready run, 1) preserves the old no-hint run length.
      */
     uint16_t consecutiveEraseBlockCount;
 } afatfsCacheBlockDescriptor_t;
@@ -881,6 +886,8 @@ typedef struct afatfs_t {
 static AFATFS_ALIGNED uint8_t afatfs_cache[FAT_SUPPORTED_SECTOR_SIZE * AFATFS_NUM_CACHE_SECTORS];
 #endif
 static afatfs_t afatfs;
+#include "asyncfatfs_trace.inc"
+
 static uint32_t afatfs_mediaGeneration; // Survives mount-state resets; no per-handle fields.
 #if ASYNCFS_ENABLE_FATFS_API
 static afatfsRequest_t *afatfs_request;
@@ -1414,6 +1421,17 @@ static void afatfs_sdcardWriteComplete(
          */
         if (afatfs.cacheDescriptor[i].sectorIndex == sectorIndex &&
             afatfs.cacheDescriptor[i].state == AFATFS_CACHE_STATE_WRITING) {
+#ifdef AFATFS_DEBUG
+            if (afatfs_findTraceSearching()) {
+                if (buffer) {
+                    afatfsFindStudy.trace.findWriteCompletions++;
+                } else {
+                    afatfsFindStudy.trace.findWriteFailures++;
+                }
+                afatfs_findTraceEvent(buffer ? AFATFS_FIND_TRACE_WRITE_COMPLETE : AFATFS_FIND_TRACE_WRITE_FAILED,
+                    sectorIndex, 0, afatfs_findTraceRegion(i));
+            }
+#endif
             if (buffer == NULL) {
                 // Write failed, remark the sector as dirty
                 afatfs.cacheDescriptor[i].state = AFATFS_CACHE_STATE_DIRTY;
@@ -1506,8 +1524,19 @@ static void afatfs_cacheFlushSector(int cacheIndex)
     afatfsCacheBlockDescriptor_t *cacheDescriptor = &afatfs.cacheDescriptor[cacheIndex];
 
 #ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
-    uint32_t blockCount = afatfs_cachedWriteRunLength(cacheIndex);
-    if (blockCount >= AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT) {
+    if (cacheDescriptor->consecutiveEraseBlockCount == AFATFS_CACHE_CONTROL_WRITE) {
+        sdcardOperationStatus_e stopped = sdcard_endWriteBlocks();
+        if (stopped != SDCARD_OPERATION_SUCCESS) {
+            if (stopped == SDCARD_OPERATION_FAILURE) {
+                afatfs.lastError = AFATFS_ERROR_BACKEND_IO;
+            }
+            return;
+        }
+    }
+    uint32_t blockCount = cacheDescriptor->consecutiveEraseBlockCount == AFATFS_CACHE_CONTROL_WRITE
+        ? 1 : afatfs_cachedWriteRunLength(cacheIndex);
+    if (cacheDescriptor->consecutiveEraseBlockCount != AFATFS_CACHE_CONTROL_WRITE &&
+        blockCount >= AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT) {
         sdcardOperationStatus_e status = sdcard_beginWriteBlocks(cacheDescriptor->sectorIndex, blockCount);
         if (status != SDCARD_OPERATION_SUCCESS) {
             if (status == SDCARD_OPERATION_FAILURE) {
@@ -1521,6 +1550,9 @@ static void afatfs_cacheFlushSector(int cacheIndex)
     switch (sdcard_writeBlock(cacheDescriptor->sectorIndex, afatfs_cacheSectorGetMemory(cacheIndex),
         afatfs_sdcardWriteComplete, afatfs_mediaGeneration)) {
         case SDCARD_OPERATION_IN_PROGRESS:
+#ifdef AFATFS_DEBUG
+            afatfs_findTraceWrite(cacheIndex, false);
+#endif
             // The card will call us back later when the buffer transmission finishes
             afatfs.cacheDirtyEntries--;
             cacheDescriptor->state = AFATFS_CACHE_STATE_WRITING;
@@ -1529,6 +1561,9 @@ static void afatfs_cacheFlushSector(int cacheIndex)
 
         case SDCARD_OPERATION_SUCCESS:
             // Buffer is already transmitted
+#ifdef AFATFS_DEBUG
+            afatfs_findTraceWrite(cacheIndex, true);
+#endif
             afatfs.cacheDirtyEntries--;
             cacheDescriptor->state = AFATFS_CACHE_STATE_IN_SYNC;
             break;
@@ -1695,6 +1730,9 @@ static AFATFS_INLINE int afatfs_allocateCacheSector(LBA_t sectorIndex, uint8_t *
         }
 #else
         (void)mirrorBuffer;
+#endif
+#ifdef AFATFS_DEBUG
+        afatfs_findTraceReplace(allocateIndex, sectorIndex);
 #endif
         afatfs_cacheSectorInit(&afatfs.cacheDescriptor[allocateIndex], sectorIndex, false);
     }
@@ -2091,11 +2129,11 @@ __forceinline
 __attribute__((always_inline)) inline
 #endif
 /**
- * @brief Find a cached page whose state permits immediate reads without allocation.
+ * @brief Find an existing readable or in-flight read page without allocation.
  * @param physicalSectorIndex Physical sector number to acquire or inspect.
- * @return Readable descriptor index, or -1 when the lookup cannot bypass allocation.
+ * @return Descriptor index, or -1 when allocation is required. READING stays private.
  */
-static int afatfs_findReadableCacheSector(LBA_t physicalSectorIndex)
+static int afatfs_findReadCacheSector(LBA_t physicalSectorIndex)
 {
     // Keep the lookup's registers out of the read-session path when querying
     // the backend; other configurations retain the inline cache-hit path.
@@ -2105,7 +2143,8 @@ static int afatfs_findReadableCacheSector(LBA_t physicalSectorIndex)
             continue;
         }
         if (descriptor->state == AFATFS_CACHE_STATE_IN_SYNC ||
-            descriptor->state == AFATFS_CACHE_STATE_DIRTY || descriptor->state == AFATFS_CACHE_STATE_WRITING) {
+            descriptor->state == AFATFS_CACHE_STATE_DIRTY || descriptor->state == AFATFS_CACHE_STATE_WRITING ||
+            descriptor->state == AFATFS_CACHE_STATE_READING) {
             return index;
         }
         break;
@@ -2150,16 +2189,28 @@ static afatfsOperationStatus_e afatfs_cacheSector(
     if (!afatfs_assert((sectorFlags & AFATFS_CACHE_WRITE) == 0 || physicalSectorIndex != 0)) {
         return AFATFS_OPERATION_FAILURE;
     }
-    if (sectorFlags == AFATFS_CACHE_READ) {
-        // Plain reads of an existing page need neither mirror recovery nor an
-        // allocation decision. Keep the allocator's bounds and access accounting.
-        int readableIndex = afatfs_findReadableCacheSector(physicalSectorIndex);
+    if (sectorFlags == AFATFS_CACHE_READ || sectorFlags == (AFATFS_CACHE_READ | AFATFS_CACHE_RETAIN)) {
+        // Existing read pages need neither mirror recovery nor an allocation
+        // decision, including retained reads and retries while RX is pending.
+        // Keep the allocator's bounds, access accounting and retention rules.
+        int readableIndex = afatfs_findReadCacheSector(physicalSectorIndex);
         if (readableIndex >= 0) {
             if (!afatfs_assert(afatfs.numClusters == 0 || physicalSectorIndex <
                     afatfs.clusterStartSector + afatfs.numClusters * afatfs.sectorsPerCluster)) {
                 return AFATFS_OPERATION_FAILURE;
             }
             afatfs.cacheDescriptor[readableIndex].accessTimestamp = ++afatfs.cacheTimer;
+            if (afatfs.cacheDescriptor[readableIndex].state == AFATFS_CACHE_STATE_READING) {
+                // Retried fread/prefetch needs no allocator scan. Never expose
+                // a page until the backend has finished CRC and acknowledged it.
+#ifdef AFATFS_PIPELINE_ALLOCATION
+                *buffer = NULL;
+#endif
+                return AFATFS_OPERATION_IN_PROGRESS;
+            }
+            if (sectorFlags & AFATFS_CACHE_RETAIN) {
+                afatfs.cacheDescriptor[readableIndex].retainCount++;
+            }
             *buffer = afatfs_cacheSectorGetMemory(readableIndex);
             return AFATFS_OPERATION_SUCCESS;
         }
@@ -2178,6 +2229,9 @@ static afatfsOperationStatus_e afatfs_cacheSector(
     }
 #endif
 
+#ifdef AFATFS_DEBUG
+    afatfsFindStudy.requestFlags = sectorFlags;
+#endif
     int cacheSectorIndex = afatfs_allocateCacheSector(physicalSectorIndex, mirrorBuffer);
 
     if (cacheSectorIndex == -1) {
@@ -2245,6 +2299,17 @@ static afatfsOperationStatus_e afatfs_cacheSector(
     }
 #endif
 
+#ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
+    if (sectorFlags & AFATFS_CACHE_WRITE) {
+        // Reuse the existing hint word: zero isolates control writes; one
+        // marks payload without pre-erasing. No new descriptor flag/storage.
+        afatfs.cacheDescriptor[cacheSectorIndex].consecutiveEraseBlockCount =
+            (sectorFlags & AFATFS_CACHE_PAYLOAD) && !(sectorFlags & AFATFS_CACHE_METADATA)
+                ? (eraseCount >= AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
+                    ? MIN(eraseCount, UINT16_MAX) : AFATFS_CACHE_PAYLOAD_NO_ERASE_HINT)
+                : AFATFS_CACHE_CONTROL_WRITE;
+    }
+#endif
     switch (afatfs.cacheDescriptor[cacheSectorIndex].state) {
         case AFATFS_CACHE_STATE_READING:
             return AFATFS_OPERATION_IN_PROGRESS;
@@ -2278,23 +2343,6 @@ static afatfsOperationStatus_e afatfs_cacheSector(
             // We only get to decide these fields if we're the first ones to cache the sector:
             afatfs.cacheDescriptor[cacheSectorIndex].discardable =
                 (sectorFlags & AFATFS_CACHE_DISCARDABLE) != 0 ? 1 : 0;
-
-#ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
-            // Only append-only data may announce future sectors. FAT and
-            // directory sectors must be captured and ready in cache first.
-            if (sectorFlags & AFATFS_CACHE_METADATA) {
-                eraseCount = 0;
-            }
-            // Don't bother pre-erasing for small block sequences
-            if (eraseCount < AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT) {
-                eraseCount = 0;
-            } else {
-                eraseCount = MIN(eraseCount,
-                    UINT16_MAX); // If caller asked for a longer chain of sectors we silently truncate that here
-            }
-
-            afatfs.cacheDescriptor[cacheSectorIndex].consecutiveEraseBlockCount = eraseCount;
-#endif
 
             // Fall through
 
@@ -2689,12 +2737,11 @@ static void afatfs_fileUnlockCacheSector(afatfsFilePtr_t file)
         if (file->type == AFATFS_FILE_TYPE_NORMAL &&
             ((afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && afatfs.sectorsPerCluster == 1)
 #ifdef ASYNCFS_ENABLE_EXFAT
-                || (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT &&
-                    !(file->mode & AFATFS_FILE_MODE_READ))
+                || afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT
 #endif
                 )) {
-            // exFAT write-only streams will not reread released payload. Leave
-            // update handles' read locality unchanged; FAT32 keeps its policy.
+            // Reuse released payload before allocation metadata, including w+.
+            // Read retention clears this hint and still prevents replacement.
             // Dirty/in-flight pages remain ineligible for cache replacement.
             afatfs.cacheDescriptor[file->writeLockedCacheIndex].discardable = true;
         }
@@ -2884,23 +2931,65 @@ static afatfsFindClusterStatus_e afatfs_findClusterWithCondition(
 #ifdef ASYNCFS_ENABLE_EXFAT
     if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
         unsigned inspected = 0;
+#ifdef AFATFS_DEBUG
+        afatfs_findTraceScanStart(*cluster);
+#endif
         while (*cluster < searchLimit) {
-            bool allocated;
-            afatfsOperationStatus_e status = afatfs_exfatBitmap(*cluster, false, false, &allocated);
+            uint8_t *bitmap;
+            uint32_t bitmapOffset = (*cluster - FAT_SMALLEST_LEGAL_CLUSTER_NUMBER) / 8;
+            afatfsOperationStatus_e status = AFATFS_OPERATION_FAILURE;
+            if (afatfs_exfatValidCluster(*cluster) && bitmapOffset < afatfs.bitmapLength) {
+                // Acquire the page once, then inspect its bits directly. No
+                // cache calls or state-machine progress while this pointer is
+                // borrowed; never retain it across a return/yield.
+                status = afatfs_exfatStreamSector(afatfs.bitmapCluster, bitmapOffset,
+                    &afatfs.bitmapCursorCluster, &afatfs.bitmapCursorIndex, &bitmap, AFATFS_CACHE_READ);
+            }
             if (status == AFATFS_OPERATION_IN_PROGRESS) {
+#ifdef AFATFS_DEBUG
+                if (afatfsFindStudy.capture && afatfs_findTraceSearching()) {
+                    afatfsFindStudy.trace.searchPending++;
+                }
+#endif
                 return AFATFS_FIND_CLUSTER_IN_PROGRESS;
             }
             if (status != AFATFS_OPERATION_SUCCESS) {
+#ifdef AFATFS_DEBUG
+                if (afatfsFindStudy.capture && afatfs_findTraceSearching()) {
+                    afatfsFindStudy.trace.searchErrors++;
+                }
+#endif
                 return AFATFS_FIND_CLUSTER_FATAL;
             }
-            if (allocated == (condition == CLUSTER_SEARCH_OCCUPIED)) {
-                return AFATFS_FIND_CLUSTER_FOUND;
-            }
-            ++*cluster;
-            // A bitmap sector describes 4096 clusters; bound CPU work as well as disk I/O per poll.
-            if (++inspected == AFATFS_EXFAT_CLUSTER_SCAN_POLL_BUDGET) {
-                return AFATFS_FIND_CLUSTER_IN_PROGRESS;
-            }
+            do {
+                bool allocated = (bitmap[((*cluster - FAT_SMALLEST_LEGAL_CLUSTER_NUMBER) / 8) %
+                        FAT_SUPPORTED_SECTOR_SIZE] &
+                    (1U << ((*cluster - FAT_SMALLEST_LEGAL_CLUSTER_NUMBER) & 7))) != 0;
+#ifdef AFATFS_DEBUG
+                afatfs_findTraceScanCheck(*cluster, allocated);
+#endif
+                if (allocated == (condition == CLUSTER_SEARCH_OCCUPIED)) {
+#ifdef AFATFS_DEBUG
+                    if (afatfsFindStudy.capture && afatfs_findTraceSearching()) {
+                        afatfsFindStudy.trace.searchFound++;
+                    }
+#endif
+                    return AFATFS_FIND_CLUSTER_FOUND;
+                }
+                ++*cluster;
+                // Keep the original 256-candidate CPU bound, even for a cached page.
+                if (++inspected == AFATFS_EXFAT_CLUSTER_SCAN_POLL_BUDGET) {
+#ifdef AFATFS_DEBUG
+                    if (afatfsFindStudy.capture && afatfs_findTraceSearching()) {
+                        afatfsFindStudy.trace.searchBudgetYields++;
+                    }
+#endif
+                    return AFATFS_FIND_CLUSTER_IN_PROGRESS;
+                }
+            } while (*cluster < searchLimit && afatfs_exfatValidCluster(*cluster) &&
+                (*cluster - FAT_SMALLEST_LEGAL_CLUSTER_NUMBER) / 8 < afatfs.bitmapLength &&
+                ((*cluster - FAT_SMALLEST_LEGAL_CLUSTER_NUMBER) / 8) / FAT_SUPPORTED_SECTOR_SIZE ==
+                    bitmapOffset / FAT_SUPPORTED_SECTOR_SIZE);
         }
         return AFATFS_FIND_CLUSTER_NOT_FOUND;
     }
@@ -5046,6 +5135,9 @@ static AFATFS_INLINE uint8_t *afatfs_fileLockCursorSectorForWrite(afatfsFilePtr_
 
         LBA_t physicalSector = afatfs_fileGetCursorPhysicalSector(file);
         uint8_t cacheFlags = AFATFS_CACHE_WRITE | AFATFS_CACHE_LOCK;
+        if (file->type == AFATFS_FILE_TYPE_NORMAL) {
+            cacheFlags |= AFATFS_CACHE_PAYLOAD;
+        }
         uint32_t cursorOffsetInSector = file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE;
         uint32_t offsetOfStartOfSector = file->cursorOffset & ~((uint32_t)FAT_SUPPORTED_SECTOR_SIZE - 1);
         uint32_t offsetOfEndOfSector = offsetOfStartOfSector + FAT_SUPPORTED_SECTOR_SIZE;
@@ -5377,171 +5469,7 @@ bool afatfs_fGetSize(afatfsFilePtr_t file, uint32_t *size)
     }
 }
 
-#ifdef AFATFS_DEBUG
-// Diagnostic only: observe pending phases without advancing them or claiming
-// that their elapsed time is CPU time. Card waits may overlap these phases.
-bool afatfs_metadataOperationPending(afatfsFilePtr_t file)
-{
-    if (file && file->type != AFATFS_FILE_TYPE_NONE && file->operation.active != AFATFS_FILE_OPERATION_NONE) {
-        return true;
-    }
-#ifdef AFATFS_HAS_JOURNAL_ENGINE
-    return afatfs.journal.ready && afatfs.journal.phase != AFATFS_JOURNAL_IDLE;
-#else
-    return false;
-#endif
-}
-
-#ifdef ASYNCFS_ENABLE_EXFAT
-// Observe existing ownership only: do not touch LRU timestamps, allocate a
-// cache page, start I/O or advance the search. Intervals are sampled occupancy,
-// not exclusive CPU time; a card wait may overlap the reported flush/read.
-static uint8_t afatfs_findFreeDiagnosticPhase(const afatfsFile_t *file)
-{
-    if (afatfs.journal.blockAllocation || (afatfs.allocationOwner && afatfs.allocationOwner != file)) {
-        return AFATFS_WRITE_PHASE_ALLOC_FIND;
-    }
-    uint32_t cluster = file->operation.state.appendFreeCluster.searchCluster;
-    if (!afatfs_exfatValidCluster(cluster)) {
-        return AFATFS_WRITE_PHASE_ALLOC_FIND;
-    }
-    uint32_t offset = (cluster - FAT_SMALLEST_LEGAL_CLUSTER_NUMBER) / 8;
-    uint32_t target = offset / afatfs_clusterSize();
-    uint32_t cursor = afatfs.bitmapCursorCluster;
-    uint32_t cursorIndex = afatfs.bitmapCursorIndex;
-    if (!cursor || target < cursorIndex) {
-        cursor = afatfs.bitmapCluster;
-        cursorIndex = 0;
-    }
-    // A fragmented bitmap needs its own FAT walk. Keep it separate rather
-    // than attributing that dependency to scanning bitmap bits or bitmap I/O.
-    if (cursorIndex < target) {
-        return AFATFS_WRITE_PHASE_FIND_BITMAP_CHAIN;
-    }
-    LBA_t sector = afatfs_fileClusterToPhysical(cursor,
-        (offset % afatfs_clusterSize()) / FAT_SUPPORTED_SECTOR_SIZE);
-    bool reusable = false;
-    bool preferred = false;
-    bool releasedDirty = false;
-    for (unsigned index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
-        const afatfsCacheBlockDescriptor_t *entry = &afatfs.cacheDescriptor[index];
-        if (entry->sectorIndex == sector && entry->state != AFATFS_CACHE_STATE_EMPTY) {
-            return entry->state == AFATFS_CACHE_STATE_READING
-                ? AFATFS_WRITE_PHASE_FIND_BITMAP_READ : AFATFS_WRITE_PHASE_FIND_BITMAP_SCAN;
-        }
-        if (entry->state == AFATFS_CACHE_STATE_EMPTY) {
-            reusable = true;
-            preferred = true;
-        } else if (entry->state == AFATFS_CACHE_STATE_IN_SYNC && !entry->locked && !entry->retainCount) {
-            reusable = true;
-            preferred |= entry->discardable;
-        } else if (entry->state == AFATFS_CACHE_STATE_DIRTY && !entry->locked && entry->discardable) {
-            releasedDirty = true;
-        }
-    }
-    if (afatfs.cacheFlushInProgress) {
-        return AFATFS_WRITE_PHASE_FIND_CACHE_FLUSH;
-    }
-    if (!reusable || (!preferred && releasedDirty)) {
-        return AFATFS_WRITE_PHASE_FIND_CACHE_PRESSURE;
-    }
-    // Includes waiting to submit the missing page, not only an active read.
-    return AFATFS_WRITE_PHASE_FIND_BITMAP_READ;
-}
-#endif
-
-uint8_t afatfs_writeDiagnosticPhase(afatfsFilePtr_t file)
-{
-#ifdef AFATFS_HAS_JOURNAL_ENGINE
-    if (afatfs.journal.ready) {
-        switch (afatfs.journal.phase) {
-            case AFATFS_JOURNAL_START:
-                return AFATFS_WRITE_PHASE_JOURNAL_START;
-            case AFATFS_JOURNAL_INDEX_READ:
-                return AFATFS_WRITE_PHASE_JOURNAL_INDEX_READ;
-            case AFATFS_JOURNAL_IMAGE_WRITE:
-                return AFATFS_WRITE_PHASE_JOURNAL_IMAGE_WRITE;
-            case AFATFS_JOURNAL_RECORD_WRITE:
-                return AFATFS_WRITE_PHASE_JOURNAL_RECORD_WRITE;
-            case AFATFS_JOURNAL_RECORD_HEADER:
-                return AFATFS_WRITE_PHASE_JOURNAL_RECORD_HEADER;
-            case AFATFS_JOURNAL_CAPTURE_DONE:
-                return AFATFS_WRITE_PHASE_JOURNAL_CAPTURE_DONE;
-            case AFATFS_JOURNAL_COMMIT:
-                return AFATFS_WRITE_PHASE_JOURNAL_COMMIT;
-            case AFATFS_JOURNAL_ERROR:
-                return AFATFS_WRITE_PHASE_JOURNAL_ERROR;
-            default:
-                break;
-        }
-    }
-#endif
-    if (!file || file->type == AFATFS_FILE_TYPE_NONE || file->operation.active == AFATFS_FILE_OPERATION_NONE) {
-        return AFATFS_WRITE_PHASE_NONE;
-    }
-    if (file->operation.active == AFATFS_FILE_OPERATION_APPEND_FREE_CLUSTER ||
-        file->operation.active == AFATFS_FILE_OPERATION_EXTEND_SUBDIRECTORY) {
-        switch (file->operation.state.appendFreeCluster.phase) {
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_FIND_FREESPACE:
-#ifdef ASYNCFS_ENABLE_EXFAT
-                if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
-                    return afatfs_findFreeDiagnosticPhase(file);
-                }
-#endif
-                return AFATFS_WRITE_PHASE_ALLOC_FIND;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BITMAP:
-                return AFATFS_WRITE_PHASE_ALLOC_BITMAP;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_CONVERT_CHAIN:
-                return AFATFS_WRITE_PHASE_ALLOC_CONVERT_CHAIN;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_ZERO_DIRECTORY:
-                return AFATFS_WRITE_PHASE_ALLOC_ZERO_DIRECTORY;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_FAT_DURABLE:
-                return AFATFS_WRITE_PHASE_ALLOC_FAT_DURABLE;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BITMAP_DURABLE:
-                return AFATFS_WRITE_PHASE_ALLOC_BITMAP_DURABLE;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_UPDATE_FAT1:
-                return AFATFS_WRITE_PHASE_ALLOC_UPDATE_FAT1;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_NEW_CLUSTER_DURABLE:
-                return AFATFS_WRITE_PHASE_ALLOC_NEW_CLUSTER_DURABLE;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_UPDATE_FAT2:
-                return AFATFS_WRITE_PHASE_ALLOC_UPDATE_FAT2;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_UPDATE_FILE_DIRECTORY:
-                return AFATFS_WRITE_PHASE_ALLOC_UPDATE_DIRECTORY;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_COMPLETE:
-                return AFATFS_WRITE_PHASE_ALLOC_COMPLETE;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_FAILURE:
-                return AFATFS_WRITE_PHASE_ALLOC_FAILURE;
-#ifdef AFATFS_PIPELINE_ALLOCATION
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BATCH_FIND:
-                return AFATFS_WRITE_PHASE_ALLOC_BATCH_FIND;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BATCH_LINKS:
-                return AFATFS_WRITE_PHASE_ALLOC_BATCH_LINKS;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_BATCH_MARK_DURABLE:
-                return AFATFS_WRITE_PHASE_ALLOC_BATCH_DURABLE;
-            case AFATFS_APPEND_FREE_CLUSTER_PHASE_COLLECT:
-                return AFATFS_WRITE_PHASE_ALLOC_COLLECT;
-#endif
-            default:
-                return AFATFS_WRITE_PHASE_FILE_OPERATION;
-        }
-    }
-#ifdef AFATFS_USE_FREEFILE
-    if (file->operation.active == AFATFS_FILE_OPERATION_APPEND_SUPERCLUSTER) {
-        switch (file->operation.state.appendSupercluster.phase) {
-            case AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FAT:
-                return AFATFS_WRITE_PHASE_SUPERCLUSTER_FAT;
-            case AFATFS_APPEND_SUPERCLUSTER_PHASE_UPDATE_FILE_DIRECTORY:
-                return AFATFS_WRITE_PHASE_SUPERCLUSTER_DIRECTORY;
-            default:
-                return AFATFS_WRITE_PHASE_SUPERCLUSTER_SETUP;
-        }
-    }
-#endif
-    return file->operation.active == AFATFS_FILE_OPERATION_SEEK ? AFATFS_WRITE_PHASE_FAT_CURSOR
-                                                             : AFATFS_WRITE_PHASE_FILE_OPERATION;
-}
-
-#endif
+#include "asyncfatfs_diagnostic.inc"
 
 /**
  * @brief Read the native FAT directory information associated with an open file.
@@ -7822,24 +7750,23 @@ uint32_t afatfs_fread(afatfsFilePtr_t file, uint8_t *buffer, uint32_t len)
             return readBytes;
         }
 
-#if defined(AFATFS_PIPELINE_ALLOCATION) && !defined(AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT)
-        if (bytesToReadThisSector == FAT_SUPPORTED_SECTOR_SIZE) {
-            // A full-sector read starts at offset zero. Expose its fixed size.
-            memcpy(buffer, sectorBuffer, FAT_SUPPORTED_SECTOR_SIZE);
-        } else {
-            memcpy(buffer, sectorBuffer + cursorOffsetInSector, bytesToReadThisSector);
-        }
-#else
-        memcpy(buffer, sectorBuffer + cursorOffsetInSector, bytesToReadThisSector);
-#endif
 #ifdef ASYNCFS_ENABLE_EXFAT
         if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT &&
             file->validDataLength < file->cursorOffset + bytesToReadThisSector) {
             uint32_t valid =
                 file->validDataLength > file->cursorOffset ? file->validDataLength - file->cursorOffset : 0;
+            // Copy only initialized bytes instead of copying then overwriting
+            // the uninitialized range. Cache/backend ownership is unchanged.
+            memcpy(buffer, sectorBuffer + cursorOffsetInSector, valid);
             memset(buffer + valid, 0, bytesToReadThisSector - valid);
-        }
+        } else
 #endif
+        if (bytesToReadThisSector == FAT_SUPPORTED_SECTOR_SIZE) {
+            // Expose the fixed size in multiread builds as well.
+            memcpy(buffer, sectorBuffer, FAT_SUPPORTED_SECTOR_SIZE);
+        } else {
+            memcpy(buffer, sectorBuffer + cursorOffsetInSector, bytesToReadThisSector);
+        }
 
         readBytes += bytesToReadThisSector;
 
@@ -13171,6 +13098,12 @@ static afatfsOperationStatus_e afatfs_exfatStreamSector(uint32_t firstCluster, u
     if (!afatfs_exfatValidCluster(*cursorCluster)) {
         return AFATFS_OPERATION_FAILURE;
     }
+#ifdef AFATFS_DEBUG
+    if (firstCluster == afatfs.bitmapCluster) {
+        afatfs_findTraceBitmap(afatfs_fileClusterToPhysical(
+            *cursorCluster, (offset % afatfs_clusterSize()) / FAT_SUPPORTED_SECTOR_SIZE));
+    }
+#endif
     return afatfs_cacheSector(
         afatfs_fileClusterToPhysical(*cursorCluster, (offset % afatfs_clusterSize()) / FAT_SUPPORTED_SECTOR_SIZE),
         sector, flags, 0);
@@ -14306,6 +14239,17 @@ static void afatfs_jcomplete(sdcardBlockOperation_e operation, uint32_t sector, 
     if (generation != afatfs_mediaGeneration || !afatfs_mediaSessionActive()) {
         return;
     }
+#ifdef AFATFS_DEBUG
+    if (operation == SDCARD_BLOCK_OPERATION_WRITE && afatfs_findTraceSearching()) {
+        if (buffer) {
+            afatfsFindStudy.trace.findWriteCompletions++;
+        } else {
+            afatfsFindStudy.trace.findWriteFailures++;
+        }
+        afatfs_findTraceEvent(buffer ? AFATFS_FIND_TRACE_WRITE_COMPLETE : AFATFS_FIND_TRACE_WRITE_FAILED,
+            sector, 0, AFATFS_FIND_TRACE_REGION_JOURNAL);
+    }
+#endif
     afatfs.journal.ioPending = false;
     afatfs.journal.ioDone = true;
     afatfs.journal.ioFailed = buffer == NULL;
@@ -14336,7 +14280,21 @@ static bool afatfs_jio(bool writing, uint32_t sector)
     if (!writing) {
         state->ioPending = sdcard_readBlock(sector, state->io, afatfs_jcomplete, afatfs_mediaGeneration);
     } else {
+#ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
+        sdcardOperationStatus_e stopped = sdcard_endWriteBlocks();
+        if (stopped != SDCARD_OPERATION_SUCCESS) {
+            if (stopped == SDCARD_OPERATION_FAILURE) {
+                afatfs.lastError = AFATFS_ERROR_BACKEND_IO;
+            }
+            return false;
+        }
+#endif
         sdcardOperationStatus_e status = sdcard_writeBlock(sector, state->io, afatfs_jcomplete, afatfs_mediaGeneration);
+#ifdef AFATFS_DEBUG
+        if (status == SDCARD_OPERATION_SUCCESS || status == SDCARD_OPERATION_IN_PROGRESS) {
+            afatfs_findTraceAccepted(sector, AFATFS_FIND_TRACE_REGION_JOURNAL, status == SDCARD_OPERATION_SUCCESS);
+        }
+#endif
         if (status == SDCARD_OPERATION_SUCCESS) {
             return true;
         }

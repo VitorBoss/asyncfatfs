@@ -19,4 +19,8 @@ foreach ($profile in @('off', 'on')) {
     & "$root/test.exe"
     if ($LASTEXITCODE) { throw "Diagnostic purity/classification failed: $profile" }
     Write-Output "$profile`: bitmap scan/read/chain, pressure and flush classified without state/cache changes."
+    & cmd /c "`"$vcvars`" >nul && cl /nologo /std:c11 /O2 /W3 /WX /D_CRT_SECURE_NO_WARNINGS $flags /I`"$configuration`" /Ilib tests/exfat_bitmap_scan.c lib/fat_standard.c /Fo`"$root/`" /Fe`"$root/scan.exe`" /link /INCREMENTAL:NO" *> "$root/scan-build.log"
+    if ($LASTEXITCODE) { throw "Bitmap scan compilation failed: $profile" }
+    & "$root/scan.exe"
+    if ($LASTEXITCODE) { throw "Bitmap scan regression failed: $profile" }
 }

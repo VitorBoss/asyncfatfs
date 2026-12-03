@@ -3,6 +3,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "asyncfatfs_config.h"
+#include "sdcard_write_trace.h"
+#include "sdcard_read_trace.h"
+#include "sdcard_spi_port.h"
 
 // Board integration supplied by benchmark_card.c and the C SD-card driver.
 // Starts initialization; true means accepted, not yet ready. Advance with
@@ -17,6 +20,12 @@ void benchmarkEndCard(void);
 bool benchmarkBackendFailed(void);
 #ifdef AFATFS_DEBUG
 bool benchmarkWaitingForCard(void);
+void benchmarkWriteTraceBegin(void);
+void benchmarkWriteTraceEnd(void);
+const sdcardWriteTrace_t *benchmarkWriteTraceGet(void);
+void benchmarkReadTraceBegin(void);
+void benchmarkReadTraceEnd(void);
+const sdcardReadTrace_t *benchmarkReadTraceGet(void);
 #endif
 uint32_t benchmarkSectorCount(void);
 uint32_t benchmarkReadSectors(void);

@@ -3,6 +3,7 @@
 SPI-board hooks, libc/compiler routines, indirect callbacks and interrupts are
 outside the stack bound. The layout baseline is a C transcription of the old
 C++ driver's runtime fields; XC16 cannot compile that C++ translation unit.
+Use --baseline-driver to compare a captured C driver's actual storage instead.
 Run optional_stack_budget.py --profile query into output/library-pic24 first.
 """
 import argparse
@@ -19,25 +20,32 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', default='C:/Program Files/Microchip/xc16/v2.10/bin/xc16-gcc.exe')
     parser.add_argument('--before', type=Path, default=Path('tests/build/spi-simplify/before.cpp'))
+    parser.add_argument('--baseline-driver', type=Path, help='Compare RAM with this captured C driver instead of the historical C++ layout.')
     parser.add_argument('--output', type=Path, default=Path('tests/build/c-driver-regression'))
     parser.add_argument('--debug-diagnostics', action='store_true')
     parser.add_argument('--journal', action='store_true')
+    parser.add_argument('--data-crc', type=int, choices=(0, 1), default=0)
     args = parser.parse_args()
     output = args.output / 'xc16'
     output.mkdir(parents=True, exist_ok=True)
-    previous = args.before.read_text(encoding='utf-8')
-    fields = re.search(r'static struct \{(.*?)\} backend;', previous, re.S).group(1)
-    fields = fields.replace('TransferState state;', 'uint8_t state;')
-    baseline = output / 'previous-layout.c'
-    baseline.write_text('#include "sdcard.h"\n#include "asyncfatfs_config.h"\n'
-                        '#if AFATFS_NUM_CACHE_SECTORS != 8\n#error "Expected eight cache sectors"\n#endif\n'
-                        'struct {\n' + fields + '\n} previousDriver;\n', encoding='utf-8')
+    baseline = args.baseline_driver
+    if baseline is None:
+        previous = args.before.read_text(encoding='utf-8')
+        fields = re.search(r'static struct \{(.*?)\} backend;', previous, re.S).group(1)
+        fields = fields.replace('TransferState state;', 'uint8_t state;')
+        baseline = output / 'previous-layout.c'
+        baseline.write_text('#include "sdcard.h"\n#include "asyncfatfs_config.h"\n'
+                            '#if AFATFS_NUM_CACHE_SECTORS != 8\n#error "Expected eight cache sectors"\n#endif\n'
+                            'struct {\n' + fields + '\n} previousDriver;\n', encoding='utf-8')
     report = {'scope': __doc__, 'cache_sectors': 8, 'budget_exclusive': 400, 'results': []}
+    if args.baseline_driver:
+        report['baseline_driver'] = str(args.baseline_driver)
     for mode in ('normal', 'short'):
         flags = ['-mcpu=24FJ256GA702', '-std=c99', '-Os', '-Ilib', '-Iexamples/sd_benchmark',
                  '-DAFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT=2', '-DAFATFS_READ_SESSION_QUERY=1']
         if mode == 'short':
             flags.append('-fshort-enums')
+        flags.append(f'-DSDCARD_USE_DATA_CRC={args.data_crc}')
         if args.debug_diagnostics:
             flags.append('-DAFATFS_DEBUG')
         if args.journal:

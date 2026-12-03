@@ -28,6 +28,36 @@ bool benchmarkWaitingForCard(void)
     return sdcard_isWaitingForCard();
 }
 
+void benchmarkWriteTraceBegin(void)
+{
+    sdcard_writeTraceBegin();
+}
+
+void benchmarkWriteTraceEnd(void)
+{
+    sdcard_writeTraceEnd();
+}
+
+const sdcardWriteTrace_t *benchmarkWriteTraceGet(void)
+{
+    return sdcard_writeTraceGet();
+}
+
+void benchmarkReadTraceBegin(void)
+{
+    sdcard_readTraceBegin();
+}
+
+void benchmarkReadTraceEnd(void)
+{
+    sdcard_readTraceEnd();
+}
+
+const sdcardReadTrace_t *benchmarkReadTraceGet(void)
+{
+    return sdcard_readTraceGet();
+}
+
 #endif
 
 uint32_t benchmarkSectorCount(void)

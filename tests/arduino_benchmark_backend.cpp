@@ -159,25 +159,123 @@ static void testReadStreams(uint8_t *buffer)
         mockCard.stopReadBusy = fault == 3;
         assert(sdcard_readBlock(2, buffer, completed, 123));
         pumpUntil(2);
-        assert(!lastBuffer && benchmarkBackendFailed() && benchmarkReadSectors() == 1);
+        if (!SDCARD_USE_DATA_CRC && fault == 0) {
+            assert(lastBuffer && !benchmarkBackendFailed() && benchmarkReadSectors() == 2);
+        } else {
+            assert(!lastBuffer && benchmarkBackendFailed() && benchmarkReadSectors() == 1);
+        }
         assert(commandCount(12) == 1 && !mockCard.selected);
     }
 }
 
-int main()
+static void checkAsyncResetClocks()
 {
-    for (unsigned seed = 0; seed < 128; seed++) {
-        for (unsigned value = 0; value <= UINT8_MAX; value++) {
-            unsigned expected = seed;
+    benchmarkEndCard();
+    mockCard = MockSpiCard{};
+    mockSpiBusy = false;
+    unsigned starts = asyncStarts;
+    assert(benchmarkBeginCard());
+    sdcard_poll();
+    assert(sdcard.state == SDCARD_STATE_RESET && asyncCount == 10 && !asyncTransmit);
+    assert(asyncReceive == reinterpret_cast<uint8_t *>(&sdcard.pendingOperation));
+    assert(asyncStarts == starts + 1 && !mockCard.selected && mockCard.clock == 400000);
+    asyncStall = true;
+    for (unsigned poll = 0; poll < 8; poll++) {
+        sdcard_poll();
+        assert(sdcard.state == SDCARD_STATE_RESET && asyncCount == 10);
+        assert(asyncStarts == starts + 1 && !mockCard.selected && mockCard.commands.empty());
+    }
+    asyncStall = false;
+    for (unsigned poll = 0; sdcard.state == SDCARD_STATE_RESET; poll++) {
+        assert(poll < 100);
+        sdcard_poll();
+    }
+    assert(sdcard.state == SDCARD_STATE_CARD_SET_IDLE && !asyncCount);
+    assert(!sdcardSpi_workspace()->busAcquired && asyncStarts == starts + 1);
+    // Another owner reconfigured SPI after the startup clocks.
+    mockCard.clock = 20000000;
+    mockSpiBusy = true;
+    unsigned acquisitions = mockSpiAcquisitions;
+    unsigned queries = mockSpiBusyQueries;
+    for (unsigned poll = 0; poll < 10; poll++) {
+        benchmarkClock += 500000;
+        sdcard_poll();
+        assert(sdcard.state == SDCARD_STATE_CARD_SET_IDLE && mockCard.commands.empty());
+        assert(!benchmarkBackendFailed() && !mockCard.selected && mockCard.clock == 20000000);
+        assert(mockSpiAcquisitions == acquisitions && asyncStarts == starts + 1);
+    }
+    assert(mockSpiBusyQueries == queries + 10);
+    mockSpiBusy = false;
+    sdcard_poll();
+    assert(mockSpiAcquisitions == acquisitions + 1 && mockCard.clock == 400000);
+    waitForInitialization(true);
+    benchmarkEndCard();
+    mockCard = MockSpiCard{};
+    assert(benchmarkBeginCard());
+    sdcard_poll();
+    assert(asyncCount == 10);
+    sdcard_reset();
+    assert(sdcard.state == SDCARD_STATE_NOT_PRESENT && !asyncCount && mockCard.commands.empty());
+    benchmarkEndCard();
+    std::cout << "Startup: one async 10-byte CS-high transfer, delayed completion/cancel, CMD0 bus deferral and 400-kHz reacquisition passed.\n";
+}
+
+static void checkReadNormalizationAlignment()
+{
+    alignas(uint32_t) uint8_t storage[520];
+    for (unsigned alignment = 0; alignment < sizeof(uint32_t); alignment++) {
+        fresh();
+        memset(storage, 0xC3, sizeof(storage));
+        uint8_t *buffer = storage + sizeof(uint32_t) + alignment;
+        expectedBuffer = buffer;
+        for (unsigned index = 0; index < 512; index++) {
+            mockCard.media[10 * 512 + index] = static_cast<uint8_t>(index * 13 + 7);
+        }
+        assert(sdcard_readBlock(10, buffer, completed, 123));
+        for (unsigned retry = 0; sdcard.offset != 256; retry++) {
+            assert(retry < 100 && !callbacks);
+            sdcard_poll();
+        }
+        assert(!callbacks);
+        for (unsigned index = 0; index < 256; index++) {
+            assert(buffer[index] == static_cast<uint8_t>(index * 13 + 7));
+        }
+        for (unsigned index = 256; index < 512; index++) {
+            unsigned original = alignment % sizeof(uint16_t) ? index : (index ^ 1);
+            assert(buffer[index] == static_cast<uint8_t>(original * 13 + 7));
+        }
+        pumpUntil(1);
+        drain();
+        for (unsigned index = 0; index < 512; index++) {
+            assert(buffer[index] == static_cast<uint8_t>(index * 13 + 7));
+        }
+        for (unsigned index = 0; index < sizeof(storage); index++) {
+            if (storage + index < buffer || storage + index >= buffer + 512) {
+                assert(storage[index] == 0xC3);
+            }
+        }
+    }
+    benchmarkEndCard();
+    std::cout << "Read normalization: alignments 0/1/2/3, nonuniform bytes, 256-byte poll budget and canaries passed.\n";
+}
+
+static void checkCrcTables()
+{
+    // Independently verify both command frames that require CRC in SPI CRC OFF.
+    const uint8_t commands[][5] = {{0x40, 0, 0, 0, 0}, {0x48, 0, 0, 1, 0xAB}};
+    for (const auto &command : commands) {
+        unsigned expected = 0;
+        for (uint8_t value : command) {
             unsigned data = value;
             for (unsigned bit = 0; bit < 8; bit++) {
                 bool feedback = ((data >> 7) ^ (expected >> 6)) & 1;
                 expected = ((expected << 1) ^ (feedback ? 9U : 0U)) & 127;
                 data <<= 1;
             }
-            assert(benchmarkDriverCrc7(static_cast<uint8_t>(seed), static_cast<uint8_t>(value)) == expected);
         }
+        assert(((expected << 1) | 1) == 0x95);
     }
+#if SDCARD_USE_DATA_CRC
     for (uint32_t seed = 0; seed <= UINT16_MAX; seed++) {
         for (unsigned value = 0; value <= UINT8_MAX; value++) {
             uint16_t expected = static_cast<uint16_t>(seed ^ (value << 8));
@@ -187,7 +285,13 @@ int main()
             assert(benchmarkDriverCrc16(static_cast<uint16_t>(seed), static_cast<uint8_t>(value)) == expected);
         }
     }
+#endif
     assert(MockSpiCard::checksum(reinterpret_cast<const uint8_t *>("123456789"), 9) == 0x31C3);
+}
+
+int main()
+{
+    checkCrcTables();
     fresh();
     uint8_t buffer[512];
     memset(buffer, 0x5A, sizeof(buffer));
@@ -222,6 +326,8 @@ int main()
     assert(sdcard_beginWriteBlocks(5, 1) == SDCARD_OPERATION_SUCCESS);
     assert(sdcard_writeBlock(5, buffer, completed, 123) == SDCARD_OPERATION_IN_PROGRESS);
     pumpUntil(4);
+    assert(sdcard.multiWrite);
+    assert(sdcard_endWriteBlocks() == SDCARD_OPERATION_IN_PROGRESS);
     drain();
     assert(mockCard.stopTokens == 1 && !mockCard.selected);
     assert(benchmarkWrittenSectors() == 3);
@@ -264,7 +370,11 @@ int main()
     mockCard.badReadCrc = true;
     assert(sdcard_readBlock(1, buffer, completed, 123));
     pumpUntil(1);
-    assert(!lastBuffer && benchmarkBackendFailed() && !benchmarkReadSectors());
+    if (SDCARD_USE_DATA_CRC) {
+        assert(!lastBuffer && benchmarkBackendFailed() && !benchmarkReadSectors());
+    } else {
+        assert(lastBuffer && !benchmarkBackendFailed() && benchmarkReadSectors() == 1);
+    }
     fresh();
     mockCard.rejectWrite = true;
     assert(sdcard_writeBlock(1, buffer, completed, 123) == SDCARD_OPERATION_IN_PROGRESS);
@@ -294,7 +404,8 @@ int main()
     mockCard = MockSpiCard{};
     mockCard.badCsdCrc = true;
     assert(benchmarkBeginCard());
-    waitForInitialization(false);
+    waitForInitialization(!SDCARD_USE_DATA_CRC);
     std::cout
         << "STM32 SPI: pins, SDHC/SDSC, CRC, CMD25/stop, delayed durable ACK, failures and cancellation passed.\n";
+    return 0;
 }

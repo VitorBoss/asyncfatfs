@@ -31,6 +31,22 @@ bool benchmarkBackendFailed()
     return false;
 }
 #ifdef AFATFS_DEBUG
+static sdcardWriteTrace_t fixtureWriteTrace;
+
+void benchmarkWriteTraceBegin()
+{
+    fixtureWriteTrace = {};
+}
+
+void benchmarkWriteTraceEnd()
+{
+}
+
+const sdcardWriteTrace_t *benchmarkWriteTraceGet()
+{
+    return &fixtureWriteTrace;
+}
+
 bool benchmarkWaitingForCard()
 {
     return false; // This fixture has no SD protocol state machine.

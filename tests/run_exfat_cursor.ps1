@@ -1,7 +1,8 @@
 param([string]$OutputDirectory = 'tests/build/exfat-cursor',
       [string]$Baseline = 'tests/build/exfat-cursor/before/lib',
       [ValidateRange(1, 100)][int]$IoDelay = 2,
-      [switch]$RequireAllocationImprovement)
+      [switch]$RequireAllocationImprovement,
+      [switch]$UpdateHandle)
 $ErrorActionPreference = 'Stop'
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -13,6 +14,7 @@ $settings += "`n#define ASYNCFS_ENABLE_EXFAT`n"
 Set-Content "$configuration/afatfs_config.h" $settings
 foreach ($profile in @('off', 'on')) {
     $flags = '/DAFATFS_DEBUG /DAFATFS_EXTERNAL_CONFIG /DAFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT=2 /DAFATFS_READ_SESSION_QUERY=1'
+    if ($UpdateHandle) { $flags += ' /DAFATFS_CURSOR_BENCH_UPDATE_MODE' }
     if ($profile -eq 'on') { $flags += ' /DAFATFS_ENABLE_JOURNAL' }
     foreach ($version in @('before', 'after')) {
         $library = if ($version -eq 'before') { (Resolve-Path $Baseline).Path } else { (Resolve-Path lib).Path }

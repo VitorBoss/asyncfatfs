@@ -1,5 +1,6 @@
 /*
- * Structure adapted from the supplied Cleanflight/Betaflight diskio.cpp.
+ * Adapted directly from RM-ECU-Assembly standalone/sdCard/asyncfatfs/diskio.c.
+ * Original function order retained; protocol continuations are all in this file.
  * GPL-3.0-or-later; see LICENSE.sdcard for the original notice.
  */
 // SD SPI backend for AsyncFatFS. Transfers advance through sdcard_poll().
@@ -13,7 +14,7 @@
 
 #define CS_LOW() sdcardSpi_chipSelect(true)
 #define CS_HIGH() sdcardSpi_chipSelect(false)
-#define FCLK_SLOW() sdcardSpi_setClock(initializationClock)
+#define FCLK_SLOW() sdcardSpi_setClock(SDCARD_MAX_SPI_INIT_CLK_HZ)
 #define FCLK_FAST() sdcardSpi_setClock(BENCH_SD_SPI_HZ)
 
 #ifndef BENCH_SD_SPI_HZ
@@ -24,12 +25,25 @@
 #endif
 
 // SD SPI protocol constants; initialization must not exceed 400 kHz.
-static const uint32_t initializationClock = 400000;
+// Retain the original dsPIC names and values for the shared protocol limits.
+#define SDCARD_MAX_SPI_INIT_CLK_HZ 400000UL
+#define SDCARD_INIT_NUM_DUMMY_BYTES 10
+#define SDCARD_MAXIMUM_BYTE_DELAY_FOR_CMD_REPLY 8
+// Bound CRC/normalization work per poll; payload SPI remains asynchronous.
+#define SDCARD_NON_DMA_CHUNK_SIZE 256
+// CMD8: supported voltage range plus the original echo/check pattern.
+#define SDCARD_IF_COND_CHECK_PATTERN 0xAB
+#define SDCARD_IF_COND_ARGUMENT (0x100UL | SDCARD_IF_COND_CHECK_PATTERN)
+#define SDCARD_INITIALIZATION_COMMAND_CRC 0x95
+#if SDCARD_IF_COND_ARGUMENT != 0x1AB
+#error "The fixed CMD8 CRC requires argument 0x1AB."
+#endif
 static const uint32_t initializationTimeout = 3000;
 static const uint32_t readTimeout = 300;
 static const uint32_t writeTimeout = 1000;
-static const uint16_t transferChunk = 256; // Bound the synchronous work in one poll.
-static const uint8_t responseBytes = 8;
+#if FAT_SUPPORTED_SECTOR_SIZE != SDCARD_BLOCK_SIZE
+#error "SD and filesystem sector sizes must match."
+#endif
 static const uint8_t idleByte = 0xFF;
 static const uint8_t idleResponse = 0x01;
 static const uint8_t illegalCommand = 0x04;
@@ -38,100 +52,29 @@ static const uint8_t startMultiWrite = 0xFC;
 static const uint8_t stopMultiWrite = 0xFD;
 static const uint8_t acceptedData = 0x05;
 static const uint8_t dataResponseMask = 0x1F;
-static const uint32_t interfacePattern = 0x1AB;
 static const uint32_t highCapacityBit = 0x40000000UL;
 static const uint32_t poweredUpBit = 0x80000000UL;
 
 sdcard_t sdcard;
+typedef char sdcardStartupScratchFits[
+    sizeof(sdcard.pendingOperation) >= SDCARD_INIT_NUM_DUMMY_BYTES ? 1 : -1];
+// Initialization can borrow the pending-operation prefix and the not-yet-known
+// capacity. This also fits 16-bit pointers, without adding a CSD buffer.
+typedef char sdcardCsdScratchFits[
+    offsetof(sdcard_t, numBlocks) + sizeof(sdcard.numBlocks) >= SDCARD_CSD_REGISTER_BYTES ? 1 : -1];
 
-static inline uint32_t sdcard_commandAddress(uint32_t blockIndex)
-{
-    return sdcard.highCapacity ? blockIndex : blockIndex * FAT_SUPPORTED_SECTOR_SIZE;
-}
+#include "diskio_trace.inc"
 
-static void sdcard_select(void)
-{
-    if (!sdcard.selected) {
-        CS_LOW();
-        sdcard.selected = true;
-        xchg_spi(idleByte);
-    }
-}
 
-static void sdcard_deselect(void)
-{
-    if (sdcard.selected) {
-        CS_HIGH();
-        xchg_spi(idleByte); // Eight clocks with CS high release MISO on the shared bus.
-        sdcard.selected = false;
-    }
-}
+// Receive status values from the dsPIC driver; no extra global rcvStat storage.
+typedef enum {
+    SDCARD_RECEIVE_SUCCESS,
+    SDCARD_RECEIVE_BLOCK_WAITING,
+    SDCARD_RECEIVE_BLOCK_IN_PROGRESS,
+    SDCARD_RECEIVE_ERROR
+} sdcardReceiveBlockStatus_e;
 
-static bool sdcard_waitForIdle(void)
-{
-    for (unsigned index = 0; index < responseBytes; index++) {
-        if (xchg_spi(idleByte) == idleByte) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Seven-bit command CRC, polynomial x^7+x^3+1. Constant table in Flash.
-static const uint8_t crc7Table[256] = {
-    0x00, 0x09, 0x12, 0x1B, 0x24, 0x2D, 0x36, 0x3F, 0x48, 0x41, 0x5A, 0x53, 0x6C, 0x65, 0x7E, 0x77,
-    0x19, 0x10, 0x0B, 0x02, 0x3D, 0x34, 0x2F, 0x26, 0x51, 0x58, 0x43, 0x4A, 0x75, 0x7C, 0x67, 0x6E,
-    0x32, 0x3B, 0x20, 0x29, 0x16, 0x1F, 0x04, 0x0D, 0x7A, 0x73, 0x68, 0x61, 0x5E, 0x57, 0x4C, 0x45,
-    0x2B, 0x22, 0x39, 0x30, 0x0F, 0x06, 0x1D, 0x14, 0x63, 0x6A, 0x71, 0x78, 0x47, 0x4E, 0x55, 0x5C,
-    0x64, 0x6D, 0x76, 0x7F, 0x40, 0x49, 0x52, 0x5B, 0x2C, 0x25, 0x3E, 0x37, 0x08, 0x01, 0x1A, 0x13,
-    0x7D, 0x74, 0x6F, 0x66, 0x59, 0x50, 0x4B, 0x42, 0x35, 0x3C, 0x27, 0x2E, 0x11, 0x18, 0x03, 0x0A,
-    0x56, 0x5F, 0x44, 0x4D, 0x72, 0x7B, 0x60, 0x69, 0x1E, 0x17, 0x0C, 0x05, 0x3A, 0x33, 0x28, 0x21,
-    0x4F, 0x46, 0x5D, 0x54, 0x6B, 0x62, 0x79, 0x70, 0x07, 0x0E, 0x15, 0x1C, 0x23, 0x2A, 0x31, 0x38,
-    0x41, 0x48, 0x53, 0x5A, 0x65, 0x6C, 0x77, 0x7E, 0x09, 0x00, 0x1B, 0x12, 0x2D, 0x24, 0x3F, 0x36,
-    0x58, 0x51, 0x4A, 0x43, 0x7C, 0x75, 0x6E, 0x67, 0x10, 0x19, 0x02, 0x0B, 0x34, 0x3D, 0x26, 0x2F,
-    0x73, 0x7A, 0x61, 0x68, 0x57, 0x5E, 0x45, 0x4C, 0x3B, 0x32, 0x29, 0x20, 0x1F, 0x16, 0x0D, 0x04,
-    0x6A, 0x63, 0x78, 0x71, 0x4E, 0x47, 0x5C, 0x55, 0x22, 0x2B, 0x30, 0x39, 0x06, 0x0F, 0x14, 0x1D,
-    0x25, 0x2C, 0x37, 0x3E, 0x01, 0x08, 0x13, 0x1A, 0x6D, 0x64, 0x7F, 0x76, 0x49, 0x40, 0x5B, 0x52,
-    0x3C, 0x35, 0x2E, 0x27, 0x18, 0x11, 0x0A, 0x03, 0x74, 0x7D, 0x66, 0x6F, 0x50, 0x59, 0x42, 0x4B,
-    0x17, 0x1E, 0x05, 0x0C, 0x33, 0x3A, 0x21, 0x28, 0x5F, 0x56, 0x4D, 0x44, 0x7B, 0x72, 0x69, 0x60,
-    0x0E, 0x07, 0x1C, 0x15, 0x2A, 0x23, 0x38, 0x31, 0x46, 0x4F, 0x54, 0x5D, 0x62, 0x6B, 0x70, 0x79
-};
-
-static uint8_t crc7(uint8_t checksum, uint8_t value)
-{
-    return crc7Table[(uint8_t)((checksum << 1) ^ value)];
-}
-
-static uint8_t sdcard_sendCommand(uint8_t code, uint32_t argument)
-{
-    sdcard_select();
-    // CMD12 interrupts an active read stream; waiting for idle would consume data.
-    if (code != SDCARD_COMMAND_GO_IDLE_STATE && code != SDCARD_COMMAND_STOP_TRANSMISSION && !sdcard_waitForIdle()) {
-        return idleByte;
-    }
-    uint8_t packet[6] = {(uint8_t)(0x40 | code), (uint8_t)(argument >> 24),
-        (uint8_t)(argument >> 16), (uint8_t)(argument >> 8), (uint8_t)(argument), 0};
-    // CRC7 works for CMD0 and CMD8 (which require CRC even when CRC mode is off).
-    uint8_t checksum = 0;
-    for (unsigned index = 0; index < 5; index++) {
-        checksum = crc7(checksum, packet[index]);
-    }
-    packet[5] = (uint8_t)((checksum << 1) | 1);
-    xmit_spi_multi(packet, sizeof(packet));
-    if (code == SDCARD_COMMAND_STOP_TRANSMISSION) {
-        xchg_spi(idleByte); // CMD12 has one mandatory stuff byte before its R1b response.
-    }
-    for (unsigned index = 0; index < responseBytes; index++) {
-        uint8_t response = xchg_spi(idleByte);
-        if (!(response & 0x80)) {
-            return response;
-        }
-    }
-    return idleByte;
-}
-
-// CRC-CCITT/XMODEM (0x1021), no reflection and no final XOR. On STM32,
-// this constant 512-byte lookup table lives in Flash, not writable SRAM.
+#if SDCARD_USE_DATA_CRC
 static const uint16_t crc16Table[256] = {
     0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
     0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF,
@@ -172,44 +115,194 @@ static uint16_t crc16(uint16_t checksum, uint8_t value)
     uint8_t index = (uint8_t)(checksum >> 8) ^ value;
     return (uint16_t)((checksum << 8) ^ crc16Table[index]);
 }
+#endif
 
-// Both directions use the same chunk size, CRC and offset progression. Literal
-// arguments at the two call sites let the optimizer specialize the SPI direction.
-static inline bool sdcard_transferData(bool writing)
+static void sdcard_select(void);
+static void sdcard_deselect(void);
+static void sdcard_completeOperation(bool successful);
+static bool sdcard_timedOut(uint32_t limit);
+static void sdcard_failInitialization(void);
+static bool sdcardSpi_poll(void);
+static inline void sdcard_drainOperation(void);
+static bool sdcard_validRange(uint32_t first, uint32_t count);
+static inline bool sdcard_prepareSession(bool writing, uint32_t blockIndex);
+static void sdcard_queueOperation(
+    uint32_t block, uint8_t *buffer, sdcard_operationCompleteCallback_c callback, uint32_t callbackData, bool writing);
+static int sdcard_sendCommand(uint8_t code, uint32_t argument);
+static bool sdcard_asyncTransfer(const uint8_t *transmit, uint8_t *receive, uint16_t count, bool payload);
+static uint8_t sdcard_controlByte(uint8_t value);
+static void sdcard_asyncState(sdcardState_e state);
+static bool sdcard_asyncData(bool writing);
+static int sdcard_asyncWriteStatus(void);
+static void sdcard_asyncFail(void);
+static bool sdcard_parseCSD(const uint8_t *csd);
+
+
+/*-----------------------------------------------------------------------*/
+/* SPI Transactions (Platform dependent)                                 */
+/*-----------------------------------------------------------------------*/
+/* Single byte SPI transaction */
+/* xchg_spi is the synchronous one-byte primitive supplied by the board port. */
+static uint8_t sdcard_controlByte(uint8_t value)
 {
-    uint16_t count = FAT_SUPPORTED_SECTOR_SIZE - sdcard.offset;
-    if (count > transferChunk) {
-        count = transferChunk;
+#ifdef AFATFS_DEBUG
+    uint32_t started = sdcard_traceActive() ? sdcardSpi_micros() : 0;
+#endif
+    sdcardSpiWorkspace_t *work = sdcardSpi_workspace();
+    work->byte = xchg_spi(value);
+#ifdef AFATFS_DEBUG
+    if (sdcard_traceActive()) {
+        sdcard_traceSpi(started, 1, false);
     }
-    uint8_t *buffer = sdcard.pendingOperation.buffer + sdcard.offset;
-    // Null TX clocks 0xFF on STM32; null RX preserves the immutable write buffer.
-    if (writing) {
-        xmit_spi_multi(buffer, count);
-    } else {
-        rcvr_spi_multi(buffer, count);
-    }
-    for (uint16_t index = 0; index < count; index++) {
-        sdcard.checksum = crc16(sdcard.checksum, buffer[index]);
-    }
-    sdcard.offset += count;
-    return sdcard.offset == FAT_SUPPORTED_SECTOR_SIZE;
+#endif
+    return work->byte;
 }
 
-static bool sdcard_readStatusOkay(void)
+/* Submit a buffer, then observe its IRQ completion on subsequent polls. */
+static bool sdcard_asyncTransfer(const uint8_t *transmit, uint8_t *receive, uint16_t count, bool payload)
 {
-    if (sdcard_sendCommand(SDCARD_COMMAND_SEND_STATUS, 0) != 0) {
+    sdcardSpiWorkspace_t *work = sdcardSpi_workspace();
+    if (!work->pending) {
+        work->pending = true;
+        if (!sdcardSpi_startTransfer(transmit, receive, count)) {
+            work->failed = true;
+        }
         return false;
     }
-    return xchg_spi(idleByte) == 0; // Second byte of the R2 status must also be clear.
+    int status = sdcardSpi_transferStatus();
+    if (!status) {
+        return false;
+    }
+    work->pending = false;
+    if (status < 0) {
+        work->failed = true;
+        return false;
+    }
+#ifdef AFATFS_DEBUG
+    if (sdcard_traceActive() && status > 0) {
+        sdcard_traceSpi(sdcardSpi_micros() - sdcardSpi_transferElapsed(), count, payload);
+    }
+#else
+    (void)payload;
+#endif
+    return true;
+}
+
+/**
+ * Returns true if the card has already been, or is currently, initializing and hasn't encountered enough errors to
+ * trip our error threshold and be disabled (i.e. our card is in and working!)
+ */
+static bool sdcardSpi_isFunctional(void)
+{
+    return sdcard.state != SDCARD_STATE_NOT_PRESENT;
+}
+
+static void sdcard_select(void)
+{
+    if (!sdcard.selected) {
+        CS_LOW();
+        sdcard.selected = true;
+    }
+}
+
+static void sdcard_deselect(void)
+{
+    if (sdcard.selected) {
+        CS_HIGH();
+        sdcardSpi_workspace()->release = true;
+        sdcard.selected = false;
+    }
+}
+
+static void sdcard_asyncState(sdcardState_e state)
+{
+    sdcardSpiWorkspace_t *work = sdcardSpi_workspace();
+    work->phase = 0;
+    work->index = 0;
+    work->normalizeWithCrc = false;
+    sdcard.state = state;
+}
+
+/**
+ * Cancel the current session and retire its buffers without a callback from
+ * the cancelled operation. Started transfers finish before ownership is released.
+ */
+void sdcard_reset(void)
+{
+#ifdef AFATFS_DEBUG
+    sdcard_readStopReason(SDCARD_READ_STOP_RESET);
+    sdcard_traceStopReason(SDCARD_WRITE_STOP_RESET);
+#endif
+    // Cancel software ownership first. No callback from the retired session may run.
+    sdcard.pendingOperation.callback = NULL;
+    if (!sdcard.initialized) {
+        sdcardSpi_abortTransfer();
+        memset(sdcardSpi_workspace(), 0, sizeof(sdcardSpiWorkspace_t));
+        memset(&sdcard.pendingOperation, 0, sizeof(sdcard.pendingOperation));
+        sdcard.numBlocks = 0;
+        sdcard.state = SDCARD_STATE_NOT_PRESENT;
+        sdcard_deselect();
+        return; // Cancel initialization without advancing its state machine.
+    }
+    if (!sdcard.selected && !sdcardSpi_workspace()->pending &&
+        (sdcard.state == SDCARD_STATE_READ_COMMAND || sdcard.state == SDCARD_STATE_WRITE_COMMAND ||
+            sdcard.state == SDCARD_STATE_BEGIN_MULTIPLE_BLOCK_WRITE)) {
+        // A command deferred for bus ownership has not touched the card.
+        // Cancel it without draining polls against another device's CS.
+        sdcard.pendingOperation.buffer = NULL;
+        sdcard.state = SDCARD_STATE_READY;
+        sdcard.operationStarted = false;
+    }
+    // Already-started transfers must release their buffer/card before returning.
+    sdcard_drainOperation();
+    if (sdcard.initialized && sdcard.multiWrite) {
+        sdcard_endWriteBlocks();
+        sdcard_drainOperation();
+    }
+    sdcard.pendingOperation.buffer = NULL;
+    if (sdcard.initialized && sdcard.multiRead && sdcard.state == SDCARD_STATE_READY) {
+        sdcard_endReadBlocks();
+        sdcard_drainOperation();
+    }
+    sdcard.multiReadBlocksRemain = 0;
+    sdcard_deselect();
 }
 
 static void sdcard_completeOperation(bool successful)
 {
+#ifdef AFATFS_DEBUG
+    if (!successful) {
+        sdcardSpi_captureFailure(sdcard.state);
+    }
+    sdcard_traceWaitEnd();
+    if (sdcardWriteStudy.active && sdcard.writing && sdcard.pendingOperation.buffer) {
+        if (!successful) {
+            sdcardWriteStudy.trace.failedBlocks++;
+        } else if (sdcard.multiWrite) {
+            sdcardWriteStudy.trace.cmd25ConfirmedBlocks++;
+            if (sdcardWriteStudy.sessionOpen) {
+                sdcardWriteStudy.current.confirmedBlocks++;
+            }
+        } else {
+            sdcardWriteStudy.trace.cmd24ConfirmedBlocks++;
+        }
+    }
+    if (!successful) {
+        sdcard_traceSessionEnd(SDCARD_WRITE_SESSION_ABORTED);
+    }
+#endif
     if (sdcard.multiRead && (!successful || sdcard.multiReadBlocksRemain == 1)) {
+#ifdef AFATFS_DEBUG
+        sdcard_readStopReason(successful ? SDCARD_READ_STOP_HINT_END : SDCARD_READ_STOP_IO_ERROR);
+#endif
         sdcard.readFailed = !successful;
         sdcard.state = SDCARD_STATE_STOP_READ_COMMAND;
+        sdcard.operationStarted = false;
         return; // Retain ownership until CMD12's busy period has ended.
     }
+#ifdef AFATFS_DEBUG
+    sdcard_readCompleted(successful);
+#endif
     sdcard_operationCompleteCallback_c callback = sdcard.pendingOperation.callback;
     uint8_t *buffer = sdcard.pendingOperation.buffer;
     uint32_t block = sdcard.pendingOperation.blockIndex;
@@ -227,8 +320,12 @@ static void sdcard_completeOperation(bool successful)
         sdcard.writes++;
         if (sdcard.multiWrite) {
             sdcard.multiWriteNextBlock++;
-            sdcard.multiWriteBlocksRemain--;
-            sdcard.state = sdcard.multiWriteBlocksRemain ? SDCARD_STATE_READY : SDCARD_STATE_STOP_WRITE_TOKEN;
+            if (sdcard.multiWriteBlocksRemain) {
+                sdcard.multiWriteBlocksRemain--;
+            }
+            // blockCount describes a ready batch, not the CMD25 lifetime.
+            // Stay selected until an explicit barrier or conflicting access.
+            sdcard.state = SDCARD_STATE_READY;
         } else {
             sdcard.state = SDCARD_STATE_READY;
             sdcard_deselect();
@@ -254,284 +351,388 @@ static bool sdcard_timedOut(uint32_t limit)
     return (uint32_t)(sdcardSpi_millis() - sdcard.operationStartTime) >= limit;
 }
 
-static bool sdcard_fetchCSD(void);
-static void sdcard_failInitialization(void);
-
-static bool sdcardSpi_poll(void)
+static inline void sdcard_drainOperation(void)
 {
-    uint8_t response;
-    if (sdcard.state == SDCARD_STATE_NOT_PRESENT ||
-        (!sdcard.initialized && sdcard.state >= SDCARD_STATE_READY)) {
-        return false;
+    while (sdcard.initialized && sdcard.state != SDCARD_STATE_READY && sdcard.state != SDCARD_STATE_NOT_PRESENT) {
+        sdcard_poll();
     }
-    // Initialization and I/O share the original central state machine.
-    // Each state performs bounded SPI work and returns while waiting.
-    doMore:
-    switch (sdcard.state) {
-        case SDCARD_STATE_RESET:
-            for (unsigned index = 0; index < 10; index++) {
-                xchg_spi(idleByte); // At least 74 clocks with CS high enter SPI mode.
-            }
-            sdcard.operationStartTime = sdcardSpi_millis();
-            sdcard.state = SDCARD_STATE_CARD_SET_IDLE;
-            break;
-        case SDCARD_STATE_CARD_SET_IDLE:
-            response = sdcard_sendCommand(SDCARD_COMMAND_GO_IDLE_STATE, 0);
-            sdcard_deselect();
-            if (response == idleResponse) {
-                sdcard.state = SDCARD_STATE_VALIDATE_INTERFACE;
-                goto doMore;
-            } else if (sdcard_timedOut(initializationTimeout)) {
-                sdcard_failInitialization();
-            }
-            break;
-        case SDCARD_STATE_VALIDATE_INTERFACE:
-            response = sdcard_sendCommand(SDCARD_COMMAND_SEND_IF_COND, interfacePattern);
-            if (response == idleResponse) {
-                uint32_t echoed = 0;
-                for (unsigned index = 0; index < 4; index++) {
-                    echoed = (echoed << 8) | xchg_spi(idleByte);
-                }
-                sdcard.versionTwo = echoed == interfacePattern;
-                if (!sdcard.versionTwo) {
-                    sdcard_failInitialization();
-                    break;
-                }
-            } else if (response != (idleResponse | illegalCommand)) {
-                sdcard_failInitialization();
-                break;
-            }
-            sdcard_deselect();
-            sdcard.operationStartTime = sdcardSpi_millis();
-            sdcard.state = SDCARD_STATE_CARD_INIT_APP_PREFIX;
-            goto doMore;
-            break;
-        case SDCARD_STATE_CARD_INIT_APP_PREFIX:
-            if (sdcard_timedOut(initializationTimeout)) {
-                sdcard_failInitialization();
-                break;
-            }
-            response = sdcard_sendCommand(SDCARD_COMMAND_APP_CMD, 0);
-            sdcard_deselect();
-            if (response == idleResponse || response == 0) {
-                sdcard.state = SDCARD_STATE_CARD_INIT_IN_PROGRESS;
-                goto doMore;
-            } else {
-                sdcard_failInitialization();
-            }
-            break;
-        case SDCARD_STATE_CARD_INIT_IN_PROGRESS:
-            if (sdcard_timedOut(initializationTimeout)) {
-                sdcard_failInitialization();
-                break;
-            }
-            response = sdcard_sendCommand(SDCARD_ACOMMAND_SEND_OP_COND, sdcard.versionTwo ? highCapacityBit : 0);
-            sdcard_deselect();
-            if (response == 0) {
-                sdcard.state = SDCARD_STATE_INITIALIZATION_READ_OCR;
-            } else if (response == idleResponse) {
-                sdcard.state = SDCARD_STATE_CARD_INIT_APP_PREFIX;
-            } else {
-                sdcard_failInitialization();
-            }
-            break;
-        case SDCARD_STATE_INITIALIZATION_READ_OCR: {
-            if (sdcard_sendCommand(SDCARD_COMMAND_READ_OCR, 0)) {
-                sdcard_failInitialization();
-                break;
-            }
-            uint32_t ocr = 0;
-            for (unsigned index = 0; index < 4; index++) {
-                ocr = (ocr << 8) | xchg_spi(idleByte);
-            }
-            sdcard_deselect();
-            if (!(ocr & poweredUpBit) || !(ocr & 0x00300000UL)) {
-                sdcard_failInitialization();
-                break;
-            }
-            sdcard.highCapacity = sdcard.versionTwo && (ocr & highCapacityBit);
-            sdcard.state = sdcard.highCapacity ? SDCARD_STATE_INITIALIZATION_SEND_CSD
-                                                : SDCARD_STATE_INITIALIZATION_SET_BLOCK_LENGTH;
-            break;
-        }
-        case SDCARD_STATE_INITIALIZATION_SET_BLOCK_LENGTH:
-            if (sdcard_sendCommand(SDCARD_COMMAND_SET_BLOCKLEN, FAT_SUPPORTED_SECTOR_SIZE)) {
-                sdcard_failInitialization();
-                break;
-            }
-            sdcard_deselect();
-            sdcard.state = SDCARD_STATE_INITIALIZATION_SEND_CSD;
-            break;
-        case SDCARD_STATE_INITIALIZATION_SEND_CSD:
-            if (sdcard_sendCommand(SDCARD_COMMAND_SEND_CSD, 0)) {
-                sdcard_failInitialization();
-                break;
-            }
-            sdcard.operationStartTime = sdcardSpi_millis();
-            sdcard.state = SDCARD_STATE_INITIALIZATION_CSD_TOKEN;
-            break;
-        case SDCARD_STATE_INITIALIZATION_CSD_TOKEN:
-            for (unsigned index = 0; index < responseBytes; index++) {
-                uint8_t token = xchg_spi(idleByte);
-                if (token == startBlock) {
-                    sdcard.state = SDCARD_STATE_INITIALIZATION_RECEIVE_CSD;
-                    break;
-                }
-                if (token != idleByte) {
-                    sdcard_failInitialization();
-                    break;
-                }
-            }
-            if (sdcard.state == SDCARD_STATE_INITIALIZATION_CSD_TOKEN && sdcard_timedOut(readTimeout)) {
-                sdcard_failInitialization();
-            }
-            goto doMore;
-            break;
-        case SDCARD_STATE_INITIALIZATION_RECEIVE_CSD:
-            if (!sdcard_fetchCSD()) {
-                sdcard_failInitialization();
-                break;
-            }
-            sdcard_deselect();
-            FCLK_FAST();
-            sdcard.initialized = true;
-            sdcard.state = SDCARD_STATE_READY;
-            return true;
-            break;
-        case SDCARD_STATE_READY:
-            return true;
-        case SDCARD_STATE_READ_COMMAND:
-            if (sdcard_sendCommand(sdcard.multiReadBlocksRemain > 1 ? SDCARD_COMMAND_READ_MULTIPLE_BLOCK : SDCARD_COMMAND_READ_SINGLE_BLOCK,
-                    sdcard_commandAddress(sdcard.pendingOperation.blockIndex))) {
-                sdcard_completeOperation(false);
-                break;
-            }
-            sdcard.multiRead = sdcard.multiReadBlocksRemain > 1;
-            sdcard.operationStartTime = sdcardSpi_millis();
-            sdcard.state = SDCARD_STATE_READING;
-            goto doMore;
-            break;
-        case SDCARD_STATE_STOP_READ_COMMAND:
-            if (sdcard_sendCommand(SDCARD_COMMAND_STOP_TRANSMISSION, 0)) {
-                sdcard.multiRead = false;
-                sdcard_completeOperation(false);
-            } else {
-                sdcard.operationStartTime = sdcardSpi_millis();
-                sdcard.state = SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_READ;
-            }
-            break;
-        case SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_READ:
-            if (sdcard_waitForIdle()) {
-                sdcard.multiRead = false;
-                if (sdcard.pendingOperation.buffer) {
-                    sdcard_completeOperation(!sdcard.readFailed);
-                } else {
-                    sdcard.state = SDCARD_STATE_READY;
-                    sdcard_deselect();
-                }
-            } else if (sdcard_timedOut(readTimeout)) {
-                sdcard.multiRead = false;
-                sdcard_completeOperation(false);
-            }
-            break;
-        case SDCARD_STATE_READING:
-            for (unsigned index = 0; index < responseBytes; index++) {
-                uint8_t token = xchg_spi(idleByte);
-                if (token == startBlock) {
-                    sdcard.state = SDCARD_STATE_RECEIVING_READ;
-                    goto doMore;
-                }
-                if (token != idleByte) {
-                    sdcard_completeOperation(false);
-                    break;
-                }
-            }
-            if (sdcard.state == SDCARD_STATE_READING && sdcard_timedOut(readTimeout)) {
-                sdcard_completeOperation(false);
-            }
-            break;
-        case SDCARD_STATE_RECEIVING_READ:
-            if (sdcard_transferData(false)) {
-                uint16_t received = (uint16_t)(xchg_spi(idleByte)) << 8;
-                received |= xchg_spi(idleByte);
-                sdcard_completeOperation(received == sdcard.checksum);
-            }
-            break;
-        case SDCARD_STATE_WRITE_COMMAND:
-            if (sdcard_sendCommand(SDCARD_COMMAND_WRITE_BLOCK, sdcard_commandAddress(sdcard.pendingOperation.blockIndex))) {
-                sdcard_completeOperation(false);
-                break;
-            }
-            sdcard.state = SDCARD_STATE_SENDING_WRITE;
-            goto doMore;
-            break;
-        case SDCARD_STATE_SENDING_WRITE:
-            if (!sdcard.offset) {
-                xchg_spi(idleByte);
-                xchg_spi(sdcard.multiWrite ? startMultiWrite : startBlock);
-            }
-            if (sdcard_transferData(true)) {
-                xchg_spi((uint8_t)(sdcard.checksum >> 8));
-                xchg_spi((uint8_t)(sdcard.checksum));
-                sdcard.operationStartTime = sdcardSpi_millis();
-                sdcard.state = SDCARD_STATE_WRITE_RESPONSE;
-                goto doMore;
-            }
-            break;
-        case SDCARD_STATE_WRITE_RESPONSE:
-            for (unsigned index = 0; index < responseBytes; index++) {
-                uint8_t response = xchg_spi(idleByte);
-                if (response == idleByte) {
-                    continue;
-                }
-                if ((response & dataResponseMask) == acceptedData) {
-                    xchg_spi(idleByte); // Allow the card's one-byte busy-assertion delay.
-                    sdcard.operationStartTime = sdcardSpi_millis();
-                    sdcard.state = SDCARD_STATE_WAITING_FOR_WRITE;
-                    goto doMore;
-                } else {
-                    sdcard_completeOperation(false);
-                }
-                break;
-            }
-            if (sdcard.state == SDCARD_STATE_WRITE_RESPONSE && sdcard_timedOut(writeTimeout)) {
-                sdcard_completeOperation(false);
-            }
-            break;
-        case SDCARD_STATE_WAITING_FOR_WRITE:
-            if (sdcard_waitForIdle()) {
-                sdcard_completeOperation(sdcard.multiWrite || sdcard_readStatusOkay());
-            } else if (sdcard_timedOut(writeTimeout)) {
-                sdcard_completeOperation(false);
-            }
-            break;
-        case SDCARD_STATE_STOP_WRITE_TOKEN:
-            xchg_spi(idleByte);
-            xchg_spi(stopMultiWrite);
-            xchg_spi(idleByte); // N_BR: busy may start one byte after the stop token.
-            sdcard.operationStartTime = sdcardSpi_millis();
-            sdcard.state = SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_WRITE;
-            goto doMore;
-            break;
-        case SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_WRITE:
-            if (sdcard_waitForIdle()) {
-                bool successful = sdcard_readStatusOkay();
-                sdcard.multiWrite = false;
-                sdcard.multiWriteBlocksRemain = 0;
-                sdcard.state = successful ? SDCARD_STATE_READY : SDCARD_STATE_NOT_PRESENT;
-                sdcard_deselect();
-            } else if (sdcard_timedOut(writeTimeout)) {
-                sdcard_completeOperation(false);
-            }
-            break;
-        case SDCARD_STATE_NOT_PRESENT:
-            break;
-        default:
-            break;
-    }
-    return sdcard.state == SDCARD_STATE_READY;
 }
 
+static void sdcard_asyncFail(void)
+{
+#ifdef AFATFS_DEBUG
+    sdcard_readStopReason(SDCARD_READ_STOP_IO_ERROR);
+    sdcardSpi_captureFailure(sdcard.state);
+#endif
+    sdcardSpi_abortTransfer();
+    memset(sdcardSpi_workspace(), 0, sizeof(sdcardSpiWorkspace_t));
+    if (!sdcard.initialized) {
+        // CSD bytes temporarily occupy the otherwise idle operation prefix.
+        memset(&sdcard.pendingOperation, 0, sizeof(sdcard.pendingOperation));
+        sdcard.numBlocks = 0;
+        sdcard_failInitialization();
+    } else {
+        // A peripheral fault cannot safely resume CMD12 over the broken SPI.
+        sdcard.multiRead = false;
+        sdcard_completeOperation(false);
+    }
+}
+
+/**
+ * Waits up to SDCARD_MAXIMUM_BYTE_DELAY_FOR_CMD_REPLY bytes for the card to become ready, send a command to the card
+ * with the given argument, waits up to SDCARD_MAXIMUM_BYTE_DELAY_FOR_CMD_REPLY bytes for a reply, and returns the
+ * first non-0xFF byte of the reply.
+ *
+ * Returns -1 while pending, otherwise the response byte (0xFF on timeout).
+ * Unlike spiWait in the original, each continuation yields to the caller.
+ */
+static inline uint32_t sdcard_commandAddress(uint32_t blockIndex)
+{
+    return sdcard.highCapacity ? blockIndex : blockIndex * SDCARD_BLOCK_SIZE;
+}
+
+static int sdcard_sendCommand(uint8_t code, uint32_t argument)
+{
+    sdcardSpiWorkspace_t *work = sdcardSpi_workspace();
+    uint8_t response;
+    switch (work->commandPhase) {
+        case 0: {
+#ifdef AFATFS_DEBUG
+            sdcard_readCommandAttempt(code);
+#endif
+            sdcard_select();
+            work->scratch[0] = 0x40 | code;
+            work->scratch[1] = argument >> 24;
+            work->scratch[2] = argument >> 16;
+            work->scratch[3] = argument >> 8;
+            work->scratch[4] = argument;
+            // SPI starts in CRC OFF mode; this driver never enables CMD59.
+            // CMD0(0) and CMD8(0x1AB) both have wire CRC/end byte 0x95.
+            // Other commands ignore CRC; keep the mandatory end bit set.
+            work->scratch[5] = SDCARD_INITIALIZATION_COMMAND_CRC;
+            work->responseCount = 0;
+            work->commandPhase = code == SDCARD_COMMAND_GO_IDLE_STATE ||
+                code == SDCARD_COMMAND_STOP_TRANSMISSION ? 2 : 1;
+#ifdef AFATFS_DEBUG
+            if (sdcardWriteStudy.active) {
+                if (code == SDCARD_COMMAND_WRITE_MULTIPLE_BLOCK) {
+                    work->value = sdcardWriteStudy.trace.spiUs;
+                    sdcardWriteStudy.trace.cmd25Attempts++;
+                } else if (code == SDCARD_COMMAND_WRITE_BLOCK) {
+                    sdcardWriteStudy.trace.cmd24Attempts++;
+                }
+            }
+#endif
+            return -1;
+        }
+        case 1:
+            if (sdcard_controlByte(idleByte) == idleByte) {
+                work->commandPhase = 2;
+                work->responseCount = 0;
+            } else if (++work->responseCount == SDCARD_MAXIMUM_BYTE_DELAY_FOR_CMD_REPLY) {
+                work->commandPhase = 0;
+#ifdef AFATFS_DEBUG
+                sdcard_readCommandResult(code, idleByte);
+#endif
+                return idleByte;
+            }
+            return -1;
+        case 2:
+            if (!sdcard_asyncTransfer(work->scratch, NULL, sizeof(work->scratch), false)) {
+                return -1;
+            }
+            work->commandPhase = code == SDCARD_COMMAND_STOP_TRANSMISSION ? 3 : 4;
+            return -1;
+        case 3:
+            sdcard_controlByte(idleByte);
+            work->commandPhase = 4;
+            return -1;
+        default:
+            response = sdcard_controlByte(idleByte);
+            if (!(response & 0x80) || ++work->responseCount == SDCARD_MAXIMUM_BYTE_DELAY_FOR_CMD_REPLY) {
+                work->commandPhase = 0;
+#ifdef AFATFS_DEBUG
+                sdcard_readCommandResult(code, response);
+#endif
+                return response;
+            }
+            return -1;
+    }
+}
+
+
+/**
+ * Transfer a complete block without waiting, then process one bounded CRC chunk.
+ * The receive continuation below returns the original SUCCESS/WAITING/IN_PROGRESS/ERROR statuses.
+ */
+static bool sdcard_asyncData(bool writing)
+{
+    sdcardSpiWorkspace_t *work = sdcardSpi_workspace();
+    uint16_t count = SDCARD_BLOCK_SIZE - sdcard.offset;
+    if (count > SDCARD_NON_DMA_CHUNK_SIZE) {
+        count = SDCARD_NON_DMA_CHUNK_SIZE;
+    }
+    uint8_t *buffer = sdcard.pendingOperation.buffer + sdcard.offset;
+    if (!work->index) {
+        // Transfer a complete cache sector in one interrupt-backed operation,
+        // as in SPI3_read/SPI3_write, then keep the existing
+        // per-poll CRC budget. index is idle in this state's payload phase and
+        // is reset on entry by sdcard_asyncState; no extra runtime flag needed.
+        if (!writing && !work->pending) {
+            work->normalizeWithCrc = true;
+        }
+        if (!sdcard_asyncTransfer(writing ? buffer : NULL, writing ? NULL : buffer, SDCARD_BLOCK_SIZE, true)) {
+            return false;
+        }
+        work->index = true;
+    }
+    if (work->failed) {
+        return false;
+    }
+#ifdef AFATFS_DEBUG
+    uint32_t started = sdcard_traceActive() ? sdcardSpi_micros() : 0;
+#endif
+    if (!writing && work->normalizeWithCrc) {
+        // A word arrives MSB-first but DR stores it little-endian. Read each
+        // pair once, normalize in place and feed CRC in wire order. The same
+        // 256-byte budget covers both operations; the rest stays unpublished.
+        uint16_t index = 0;
+#if !SDCARD_USE_DATA_CRC || defined(AFATFS_DEBUG)
+        // Normalize two pairs per load/store when no fused CRC is needed.
+        // memcpy preserves aliasing rules; the alignment check also avoids
+        // requiring unaligned word accesses on a board with trapping enabled.
+        if (!((uintptr_t)buffer % sizeof(uint32_t))) {
+            for (; index + sizeof(uint32_t) <= count; index += sizeof(uint32_t)) {
+                uint32_t value;
+                memcpy(&value, buffer + index, sizeof(value));
+                // The portable expression is not recognized as REV16 by the
+                // installed ARM GCC. Select the single instruction explicitly;
+                // XC16 and host builds retain the endian-independent fallback.
+#if defined(__GNUC__) && defined(__ARM_ARCH) && __ARM_ARCH >= 6
+                __asm__("rev16 %0, %0" : "+r"(value));
+#else
+                value = ((value & UINT32_C(0x00FF00FF)) << 8) |
+                    ((value >> 8) & UINT32_C(0x00FF00FF));
+#endif
+                memcpy(buffer + index, &value, sizeof(value));
+            }
+        }
+#endif
+        // Retain the pair path for a 2-byte-aligned buffer or a trailing pair,
+        // and retain the fused CRC path in production when CRC is enabled.
+        for (; index < count; index += sizeof(uint16_t)) {
+            uint8_t first = buffer[index + 1];
+            uint8_t second = buffer[index];
+            buffer[index] = first;
+            buffer[index + 1] = second;
+#if SDCARD_USE_DATA_CRC && !defined(AFATFS_DEBUG)
+            sdcard.checksum = crc16(crc16(sdcard.checksum, first), second);
+#endif
+        }
+#if SDCARD_USE_DATA_CRC
+    } else {
+        for (uint16_t index = 0; index < count; index++) {
+            sdcard.checksum = crc16(sdcard.checksum, buffer[index]);
+        }
+#endif
+    }
+#ifdef AFATFS_DEBUG
+    if (!writing && work->normalizeWithCrc) {
+        if (sdcard_traceActive()) {
+            sdcard_traceNormalize(started);
+#if SDCARD_USE_DATA_CRC
+            started = sdcardSpi_micros();
+#endif
+        }
+#if SDCARD_USE_DATA_CRC
+        // Debug measures the two costs separately; production keeps the fused
+        // normalization/CRC pass above, with identical storage and poll budget.
+        for (uint16_t index = 0; index < count; index++) {
+            sdcard.checksum = crc16(sdcard.checksum, buffer[index]);
+        }
+#endif
+    }
+#endif
+#if defined(AFATFS_DEBUG) && SDCARD_USE_DATA_CRC
+    if (sdcard_traceActive()) {
+        sdcard_traceCrc(started);
+    }
+#endif
+    sdcard.offset += count;
+    return sdcard.offset == SDCARD_BLOCK_SIZE;
+}
+
+static sdcardReceiveBlockStatus_e sdcard_receiveDataBlock(void)
+{
+    sdcardSpiWorkspace_t *work = sdcardSpi_workspace();
+    uint8_t response;
+    if (sdcard.state == SDCARD_STATE_READING) {
+        response = sdcard_controlByte(idleByte);
+        if (response == idleByte) {
+            return SDCARD_RECEIVE_BLOCK_WAITING;
+        }
+        if (response != startBlock) {
+            return SDCARD_RECEIVE_ERROR;
+        }
+#ifdef AFATFS_DEBUG
+        sdcard_traceWaitEnd();
+#endif
+        sdcard_asyncState(SDCARD_STATE_RECEIVING_READ);
+    }
+    if (!sdcard_asyncData(false)) {
+        // Peripheral faults are retired by the central failure path, which
+        // aborts the transfer before releasing its buffer or attempting CMD12.
+        return SDCARD_RECEIVE_BLOCK_IN_PROGRESS;
+    }
+    work->receivedCrc = (uint16_t)sdcard_controlByte(idleByte) << 8;
+    work->receivedCrc |= sdcard_controlByte(idleByte);
+#ifdef AFATFS_DEBUG
+    sdcard_readBlockChecked(!SDCARD_USE_DATA_CRC || work->receivedCrc == sdcard.checksum);
+#endif
+    return !SDCARD_USE_DATA_CRC || work->receivedCrc == sdcard.checksum
+        ? SDCARD_RECEIVE_SUCCESS : SDCARD_RECEIVE_ERROR;
+}
+
+static void sdcard_sendDataBlockFinish(void)
+{
+#if SDCARD_USE_DATA_CRC
+    sdcard_controlByte(sdcard.checksum >> 8);
+    sdcard_controlByte((uint8_t)sdcard.checksum);
+#else
+    // CRC bytes still occupy two wire bytes, even when the card ignores them.
+    sdcard_controlByte(idleByte);
+    sdcard_controlByte(idleByte);
+#endif
+}
+
+static int sdcard_asyncWriteStatus(void)
+{
+    sdcardSpiWorkspace_t *work = sdcardSpi_workspace();
+    if (!work->phase) {
+        if (sdcard_controlByte(idleByte) != idleByte) {
+            return -1;
+        }
+#ifdef AFATFS_DEBUG
+        sdcard_traceWaitEnd();
+#endif
+        if (sdcard.multiWrite && sdcard.state == SDCARD_STATE_WAITING_FOR_WRITE) {
+            return 1;
+        }
+        work->phase = 1;
+    }
+    if (work->phase == 1) {
+        int status = sdcard_sendCommand(SDCARD_COMMAND_SEND_STATUS, 0);
+        if (status < 0) {
+            return -1;
+        }
+        if (status) {
+            return 0;
+        }
+        work->phase = 2;
+    }
+    return sdcard_controlByte(idleByte) == 0;
+}
+
+/**
+ * Begin sending a buffer of SDCARD_BLOCK_SIZE bytes to the SD card.
+ */
+static void sdcard_sendDataBlockBegin(void)
+{
+    sdcardSpiWorkspace_t *work = sdcardSpi_workspace();
+    sdcard_controlByte(idleByte);
+    sdcard_controlByte(sdcard.multiWrite ? startMultiWrite : startBlock);
+    work->phase = 2;
+}
+
+/* No persistent CID copy is required by the library backend API. */
+
+static bool sdcard_parseCSD(const uint8_t *csd)
+{
+    // Decode CSD geometry without a persistent register buffer.
+    if (!(csd[15] & 1)) {
+        return false;
+    }
+    uint64_t sectors;
+    if ((csd[0] >> 6) == 1 && sdcard.highCapacity) {
+        uint32_t size = ((uint32_t)(csd[7] & 0x3F) << 16) | ((uint32_t)(csd[8]) << 8) | csd[9];
+        sectors = ((uint64_t)(size) + 1) * 1024;
+    } else if ((csd[0] >> 6) == 0 && !sdcard.highCapacity) {
+        uint32_t size =
+            ((uint32_t)(csd[6] & 3) << 10) | ((uint32_t)(csd[7]) << 2) | (csd[8] >> 6);
+        unsigned multiplier = ((csd[9] & 3) << 1) | (csd[10] >> 7);
+        uint64_t bytes = ((uint64_t)(size) + 1) << (multiplier + 2 + (csd[5] & 0x0F));
+        if (bytes > UINT32_MAX) {
+            return false; // SDSC sdcard_sendCommand byte addresses must fit uint32_t.
+        }
+        sectors = bytes / SDCARD_BLOCK_SIZE;
+    } else {
+        return false;
+    }
+    if (!sectors || sectors > UINT32_MAX) {
+        return false;
+    }
+    sdcard.numBlocks = (uint32_t)(sectors);
+    return true;
+
+}
+
+/**
+ * Optional preinitialization entry point retained from the original driver.
+ * The library starts setup through sdcardSpi_init.
+ */
+
+
+void sdcardSpi_preInit(void)
+{
+    // GPIO setup is deferred to sdcardSpi_init, as required by the board port.
+}
+
+/**
+ * Begin the initialization process for the SD card. This must be called first before any other sdcard_ routine.
+ */
+static void sdcard_failInitialization(void)
+{
+    sdcard_deselect();
+    sdcardSpi_portEnd();
+    sdcard.state = SDCARD_STATE_NOT_PRESENT;
+}
+
+bool sdcardSpi_init(void)
+{
+    // Start only. sdcard_poll() owns initialization and reports readiness later.
+    if (sdcard.initialized ||
+        (sdcard.state > SDCARD_STATE_NOT_PRESENT && sdcard.state < SDCARD_STATE_READY)) {
+        return false;
+    }
+    memset(&sdcard, 0, sizeof(sdcard));
+    sdcardSpi_portInit();
+    // Prepare initialization. Restore SPI settings only after bus acquisition.
+    FCLK_SLOW();
+    sdcard.operationStartTime = sdcardSpi_millis();
+    sdcard.operationStarted = true;
+    sdcard.state = SDCARD_STATE_RESET;
+    return true;
+}
+
+
+/*
+ * Returns true if the card is ready to accept read/write commands.
+ */
+static bool sdcard_isReady(void)
+{
+  return sdcard.state == SDCARD_STATE_READY || sdcard.state == SDCARD_STATE_BEGIN_MULTIPLE_BLOCK_WRITE;
+}
+
+/**
+ * Send the stop-transmission token to complete a multi-block write.
+ *
+ * Returns:
+ *     SDCARD_OPERATION_IN_PROGRESS - We're now waiting for that stop to complete, the card will enter
+ *                                    the SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_WRITE state.
+ *     SDCARD_OPERATION_SUCCESS     - The multi-block write finished immediately, the card will enter
+ *                                    the SDCARD_READY state.
+ *
+ */
 sdcardOperationStatus_e sdcard_endWriteBlocks(void)
 {
     if (!sdcard.initialized || sdcard.state == SDCARD_STATE_NOT_PRESENT) {
@@ -541,49 +742,419 @@ sdcardOperationStatus_e sdcard_endWriteBlocks(void)
         return SDCARD_OPERATION_BUSY;
     }
     if (sdcard.multiWrite) {
+#ifdef AFATFS_DEBUG
+        sdcard_traceStopReason(SDCARD_WRITE_STOP_EXPLICIT);
+#endif
         sdcard.state = SDCARD_STATE_STOP_WRITE_TOKEN;
+        sdcard.operationStarted = false;
         return SDCARD_OPERATION_IN_PROGRESS;
     }
     return SDCARD_OPERATION_SUCCESS;
 }
 
-static inline void sdcard_drainOperation(void)
+/**
+ * Call periodically for the SD card to perform in-progress transfers.
+ *
+ * Returns true if the card is ready to accept commands.
+ */
+static bool sdcardSpi_poll(void)
 {
-    while (sdcard.initialized && sdcard.state != SDCARD_STATE_READY && sdcard.state != SDCARD_STATE_NOT_PRESENT) {
-        sdcard_poll();
+    sdcardSpiWorkspace_t *work = sdcardSpi_workspace();
+    uint8_t response;
+    int result;
+    uint32_t timeout = sdcard.state == SDCARD_STATE_INITIALIZATION_CSD_TOKEN ? readTimeout
+        : !sdcard.initialized ? initializationTimeout
+        : ((sdcard.state == SDCARD_STATE_READING || sdcard.state == SDCARD_STATE_RECEIVING_READ ||
+            sdcard.state == SDCARD_STATE_STOP_READ_COMMAND || sdcard.state == SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_READ)
+                ? readTimeout : writeTimeout);
+    if (sdcard.state == SDCARD_STATE_NOT_PRESENT) {
+        return false;
     }
-}
-
-void sdcard_reset(void)
-{
-    // Cancel software ownership first. No callback from the retired session may run.
-    sdcard.pendingOperation.callback = NULL;
-    if (!sdcard.initialized) {
-        sdcard.state = SDCARD_STATE_NOT_PRESENT;
-        sdcard_deselect();
-        return; // Cancel initialization without advancing its state machine.
+    if (!work->busAcquired && !sdcard.selected && !work->pending && !work->release && !work->failed &&
+        sdcard.state != SDCARD_STATE_READY && spiIsBusy()) {
+        // Arbitration is not a card timeout. Keep queued ownership and retry
+        // next poll; selected streams and their release clocks never yield here.
+        sdcard.operationStarted = false;
+        return false;
     }
-    if (sdcard.state == SDCARD_STATE_READ_COMMAND || sdcard.state == SDCARD_STATE_WRITE_COMMAND ||
-        (sdcard.state == SDCARD_STATE_SENDING_WRITE && !sdcard.offset && sdcard.multiWrite)) {
-        sdcard.pendingOperation.buffer = NULL;
-        sdcard.state = SDCARD_STATE_READY;
-        if (!sdcard.multiWrite) {
-            sdcard_deselect();
+    if (!sdcard.operationStarted && sdcard.state != SDCARD_STATE_READY) {
+        sdcard.operationStartTime = sdcardSpi_millis();
+        sdcard.operationStarted = true;
+    }
+    if (work->failed || (sdcard.state != SDCARD_STATE_READY &&
+        sdcard_timedOut(timeout))) {
+        sdcard_asyncFail();
+        return false;
+    }
+    // Finish the CS-high release clocks before selecting a new transaction.
+    if (work->release) {
+        sdcard_controlByte(idleByte);
+        work->release = false;
+        work->busAcquired = false;
+        return false;
+    }
+    if (!work->busAcquired && !sdcard.selected && sdcard.state != SDCARD_STATE_READY &&
+        !(sdcard.state == SDCARD_STATE_INITIALIZATION_RECEIVE_CSD && work->phase == 3)) {
+        if (!sdcardSpi_acquire(sdcard.initialized ? BENCH_SD_SPI_HZ : SDCARD_MAX_SPI_INIT_CLK_HZ)) {
+            sdcard_asyncFail();
+            return false;
         }
+        work->busAcquired = true;
     }
-    // Already-started transfers must release their buffer/card before returning.
-    sdcard_drainOperation();
-    if (sdcard.initialized && sdcard.multiWrite) {
-        sdcard_endWriteBlocks();
-        sdcard_drainOperation();
+    switch (sdcard.state) {
+        case SDCARD_STATE_RESET:
+            // Like the original SPI3 dummy receive: clock 0xFF with CS high.
+            // No user operation exists yet, so borrow its prefix as RX scratch.
+            if (sdcard_asyncTransfer(NULL, (uint8_t *)&sdcard.pendingOperation,
+                    SDCARD_INIT_NUM_DUMMY_BYTES, false)) {
+                memset(&sdcard.pendingOperation, 0, sizeof(sdcard.pendingOperation));
+                // Yield the CS-high bus between startup clocks and CMD0.
+                // The next poll checks spiIsBusy and reacquires at init speed,
+                // even if another device changed the SPI settings meanwhile.
+                work->busAcquired = false;
+                sdcard.operationStarted = false;
+                sdcard_asyncState(SDCARD_STATE_CARD_SET_IDLE);
+            }
+            break;
+        case SDCARD_STATE_CARD_SET_IDLE:
+            result = sdcard_sendCommand(SDCARD_COMMAND_GO_IDLE_STATE, 0);
+            if (result >= 0) {
+                sdcard_deselect();
+                if (result == idleResponse) {
+                    sdcard_asyncState(SDCARD_STATE_VALIDATE_INTERFACE);
+                }
+            }
+            break;
+        case SDCARD_STATE_VALIDATE_INTERFACE:
+            if (!work->phase) {
+                result = sdcard_sendCommand(SDCARD_COMMAND_SEND_IF_COND, SDCARD_IF_COND_ARGUMENT);
+                if (result < 0) {
+                    break;
+                }
+                if (result == (idleResponse | illegalCommand)) {
+                    sdcard.versionTwo = false;
+                    sdcard.operationStartTime = sdcardSpi_millis();
+                    sdcard_deselect();
+                    sdcard_asyncState(SDCARD_STATE_CARD_INIT_APP_PREFIX);
+                    break;
+                }
+                if (result != idleResponse) {
+                    sdcard_asyncFail();
+                    break;
+                }
+                work->value = 0;
+                work->phase = 1;
+            }
+            response = sdcard_controlByte(idleByte);
+            work->value = (work->value << 8) | response;
+            if (++work->index == 4) {
+                sdcard.versionTwo = work->value == SDCARD_IF_COND_ARGUMENT;
+                if (!sdcard.versionTwo) {
+                    sdcard_asyncFail();
+                    break;
+                }
+                sdcard_deselect();
+                sdcard.operationStartTime = sdcardSpi_millis();
+                sdcard_asyncState(SDCARD_STATE_CARD_INIT_APP_PREFIX);
+            }
+            break;
+        case SDCARD_STATE_CARD_INIT_APP_PREFIX:
+            result = sdcard_sendCommand(SDCARD_COMMAND_APP_CMD, 0);
+            if (result >= 0) {
+                sdcard_deselect();
+                if (result == 0 || result == idleResponse) {
+                    sdcard_asyncState(SDCARD_STATE_CARD_INIT_IN_PROGRESS);
+                } else {
+                    sdcard_asyncFail();
+                }
+            }
+            break;
+        case SDCARD_STATE_CARD_INIT_IN_PROGRESS:
+            result = sdcard_sendCommand(SDCARD_ACOMMAND_SEND_OP_COND, sdcard.versionTwo ? highCapacityBit : 0);
+            if (result >= 0) {
+                sdcard_deselect();
+                if (result == 0) {
+                    sdcard_asyncState(SDCARD_STATE_INITIALIZATION_READ_OCR);
+                } else if (result == idleResponse) {
+                    sdcard_asyncState(SDCARD_STATE_CARD_INIT_APP_PREFIX);
+                } else {
+                    sdcard_asyncFail();
+                }
+            }
+            break;
+        case SDCARD_STATE_INITIALIZATION_READ_OCR:
+            if (!work->phase) {
+                result = sdcard_sendCommand(SDCARD_COMMAND_READ_OCR, 0);
+                if (result < 0) {
+                    break;
+                }
+                if (result) {
+                    sdcard_asyncFail();
+                    break;
+                }
+                work->phase = 1;
+                work->value = 0;
+            }
+            response = sdcard_controlByte(idleByte);
+            work->value = (work->value << 8) | response;
+            if (++work->index == 4) {
+                if (!(work->value & poweredUpBit) || !(work->value & 0x00300000UL)) {
+                    sdcard_asyncFail();
+                    break;
+                }
+                sdcard.highCapacity = sdcard.versionTwo && (work->value & highCapacityBit);
+                sdcard_deselect();
+                sdcard_asyncState(sdcard.highCapacity ? SDCARD_STATE_INITIALIZATION_SEND_CSD
+                                                     : SDCARD_STATE_INITIALIZATION_SET_BLOCK_LENGTH);
+            }
+            break;
+        case SDCARD_STATE_INITIALIZATION_SET_BLOCK_LENGTH:
+        case SDCARD_STATE_INITIALIZATION_SEND_CSD:
+            result = sdcard_sendCommand(sdcard.state == SDCARD_STATE_INITIALIZATION_SEND_CSD
+                    ? SDCARD_COMMAND_SEND_CSD : SDCARD_COMMAND_SET_BLOCKLEN,
+                sdcard.state == SDCARD_STATE_INITIALIZATION_SEND_CSD ? 0 : SDCARD_BLOCK_SIZE);
+            if (result >= 0) {
+                if (result) {
+                    sdcard_asyncFail();
+                } else if (sdcard.state == SDCARD_STATE_INITIALIZATION_SET_BLOCK_LENGTH) {
+                    sdcard_deselect();
+                    sdcard_asyncState(SDCARD_STATE_INITIALIZATION_SEND_CSD);
+                } else {
+                    sdcard.operationStartTime = sdcardSpi_millis();
+                    sdcard_asyncState(SDCARD_STATE_INITIALIZATION_CSD_TOKEN);
+                }
+            }
+            break;
+        case SDCARD_STATE_INITIALIZATION_CSD_TOKEN:
+            response = sdcard_controlByte(idleByte);
+            if (response == startBlock) {
+#ifdef AFATFS_DEBUG
+                sdcard_traceWaitEnd();
+#endif
+                sdcard_asyncState(SDCARD_STATE_INITIALIZATION_RECEIVE_CSD);
+            } else if (response != idleByte) {
+                sdcard_asyncFail();
+            }
+            break;
+        case SDCARD_STATE_INITIALIZATION_RECEIVE_CSD:
+            if (!work->phase) {
+                // No user operation or published capacity exists during init.
+                uint8_t *csd = (uint8_t *)&sdcard;
+                if (!sdcard_asyncTransfer(NULL, csd, SDCARD_CSD_REGISTER_BYTES, true)) {
+                    break;
+                }
+#if SDCARD_USE_DATA_CRC
+                sdcard.checksum = 0;
+                for (unsigned index = 0; index < SDCARD_CSD_REGISTER_BYTES; index++) {
+                    sdcard.checksum = crc16(sdcard.checksum, csd[index]);
+                }
+#endif
+                work->phase = 1;
+            }
+            if (work->phase < 3) {
+                response = sdcard_controlByte(idleByte);
+                if (work->phase == 1) {
+                    work->receivedCrc = (uint16_t)response << 8;
+                    work->phase = 2;
+                } else {
+                    work->receivedCrc |= response;
+                    bool valid = (!SDCARD_USE_DATA_CRC || work->receivedCrc == sdcard.checksum) &&
+                        sdcard_parseCSD((const uint8_t *)&sdcard);
+                    memset(&sdcard.pendingOperation, 0, sizeof(sdcard.pendingOperation));
+                    if (!valid) {
+                        sdcard_asyncFail();
+                        break;
+                    }
+                    sdcard_deselect();
+                    work->phase = 3;
+                }
+            } else if (work->phase == 3) {
+                FCLK_FAST();
+                sdcard.initialized = true;
+                sdcard_asyncState(SDCARD_STATE_READY);
+            }
+            break;
+        case SDCARD_STATE_BEGIN_MULTIPLE_BLOCK_WRITE:
+        case SDCARD_STATE_READ_COMMAND:
+        case SDCARD_STATE_WRITE_COMMAND:
+        case SDCARD_STATE_STOP_READ_COMMAND: {
+            uint8_t command = SDCARD_COMMAND_STOP_TRANSMISSION;
+            uint32_t argument = 0;
+            if (sdcard.state == SDCARD_STATE_BEGIN_MULTIPLE_BLOCK_WRITE) {
+                command = SDCARD_COMMAND_WRITE_MULTIPLE_BLOCK;
+                argument = sdcard_commandAddress(sdcard.multiWriteNextBlock);
+            } else if (sdcard.state != SDCARD_STATE_STOP_READ_COMMAND) {
+                command = sdcard.state == SDCARD_STATE_WRITE_COMMAND ? SDCARD_COMMAND_WRITE_BLOCK
+                    : (sdcard.multiReadBlocksRemain > 1 ? SDCARD_COMMAND_READ_MULTIPLE_BLOCK
+                                                       : SDCARD_COMMAND_READ_SINGLE_BLOCK);
+                argument = sdcard_commandAddress(sdcard.pendingOperation.blockIndex);
+            }
+            result = sdcard_sendCommand(command, argument);
+            if (result < 0) {
+                break;
+            }
+            if (result) {
+                sdcard.multiRead = false;
+                sdcard_completeOperation(false);
+                break;
+            }
+            sdcard.operationStartTime = sdcardSpi_millis();
+            if (sdcard.state == SDCARD_STATE_BEGIN_MULTIPLE_BLOCK_WRITE) {
+                sdcard.multiWrite = true;
+#ifdef AFATFS_DEBUG
+                if (sdcardWriteStudy.active) {
+                    sdcardWriteStudy.trace.cmd25Accepted++;
+                    sdcard_traceSessionBegin(sdcard.multiWriteNextBlock, sdcard.multiWriteBlocksRemain, false);
+                    sdcardWriteStudy.current.spiUs = sdcardWriteStudy.trace.spiUs - work->value;
+                }
+#endif
+                sdcard_asyncState(SDCARD_STATE_READY);
+            } else if (sdcard.state == SDCARD_STATE_WRITE_COMMAND) {
+#ifdef AFATFS_DEBUG
+                if (sdcardWriteStudy.active) {
+                    sdcardWriteStudy.trace.cmd24Accepted++;
+                }
+#endif
+                sdcard_asyncState(SDCARD_STATE_SENDING_WRITE);
+            } else if (sdcard.state == SDCARD_STATE_READ_COMMAND) {
+                sdcard.multiRead = sdcard.multiReadBlocksRemain > 1;
+                sdcard_asyncState(SDCARD_STATE_READING);
+#ifdef AFATFS_DEBUG
+                sdcard_traceWaitBegin(SDCARD_WRITE_WAIT_READ_TOKEN);
+#endif
+                goto readToken;
+            } else {
+                sdcard_asyncState(SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_READ);
+#ifdef AFATFS_DEBUG
+                sdcard_traceWaitBegin(SDCARD_WRITE_WAIT_READ_STOP);
+#endif
+                goto readStopBusy;
+            }
+            break;
+        }
+        case SDCARD_STATE_SENDING_WRITE:
+            if (work->phase < 2) {
+                sdcard_sendDataBlockBegin();
+            }
+            if (work->phase == 2) {
+                if (!sdcard_asyncData(true)) {
+                    break;
+                }
+                work->phase = 3;
+            }
+            sdcard_sendDataBlockFinish();
+#ifdef AFATFS_DEBUG
+            if (sdcardWriteStudy.active) {
+                if (sdcard.multiWrite) {
+                    sdcardWriteStudy.trace.cmd25SentBlocks++;
+                    if (sdcardWriteStudy.sessionOpen) {
+                        sdcardWriteStudy.current.sentBlocks++;
+                    }
+                } else {
+                    sdcardWriteStudy.trace.cmd24SentBlocks++;
+                }
+            }
+#endif
+            sdcard.operationStartTime = sdcardSpi_millis();
+            sdcard_asyncState(SDCARD_STATE_WRITE_RESPONSE);
+#ifdef AFATFS_DEBUG
+            sdcard_traceWaitBegin(SDCARD_WRITE_WAIT_RESPONSE);
+#endif
+            break;
+        case SDCARD_STATE_WRITE_RESPONSE:
+            response = sdcard_controlByte(idleByte);
+            if (work->phase) {
+                sdcard.operationStartTime = sdcardSpi_millis();
+                sdcard_asyncState(SDCARD_STATE_WAITING_FOR_WRITE);
+#ifdef AFATFS_DEBUG
+                sdcard_traceWaitBegin(SDCARD_WRITE_WAIT_PROGRAM);
+#endif
+            } else if (response != idleByte) {
+                if ((response & dataResponseMask) != acceptedData) {
+                    sdcard_completeOperation(false);
+                } else {
+#ifdef AFATFS_DEBUG
+                    sdcard_traceWaitEnd();
+#endif
+                    work->phase = 1; // One N_BR byte before examining busy.
+                }
+            }
+            break;
+        case SDCARD_STATE_WAITING_FOR_WRITE:
+        case SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_WRITE:
+            result = sdcard_asyncWriteStatus();
+            if (result >= 0) {
+                work->phase = 0;
+                if (sdcard.state == SDCARD_STATE_WAITING_FOR_WRITE) {
+                    sdcard_completeOperation(result != 0);
+                } else {
+                    sdcard.multiWrite = false;
+                    sdcard.multiWriteBlocksRemain = 0;
+                    sdcard.state = result ? SDCARD_STATE_READY : SDCARD_STATE_NOT_PRESENT;
+                    sdcard_deselect();
+#ifdef AFATFS_DEBUG
+                    if (sdcardWriteStudy.active) {
+                        sdcardWriteStudy.trace.stopCompletions++;
+                    }
+                    sdcard_traceSessionEnd(result ? SDCARD_WRITE_SESSION_STOPPED : SDCARD_WRITE_SESSION_STATUS_ERROR);
+#endif
+                }
+            }
+            break;
+        case SDCARD_STATE_READING:
+        case SDCARD_STATE_RECEIVING_READ:
+readToken:
+            switch (sdcard_receiveDataBlock()) {
+                case SDCARD_RECEIVE_SUCCESS:
+                    sdcard_completeOperation(true);
+                    break;
+                case SDCARD_RECEIVE_BLOCK_WAITING:
+                case SDCARD_RECEIVE_BLOCK_IN_PROGRESS:
+                    // The central timeout check applies before the next retry.
+                    break;
+                case SDCARD_RECEIVE_ERROR:
+                    sdcard_completeOperation(false);
+                    break;
+            }
+            break;
+        case SDCARD_STATE_STOP_WRITE_TOKEN:
+            sdcard_controlByte(work->phase == 1 ? stopMultiWrite : idleByte);
+#ifdef AFATFS_DEBUG
+            if (work->phase == 1 && sdcardWriteStudy.active) {
+                sdcardWriteStudy.trace.stopTokens++;
+            }
+#endif
+            if (++work->phase == 3) {
+                sdcard.operationStartTime = sdcardSpi_millis();
+                sdcard_asyncState(SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_WRITE);
+#ifdef AFATFS_DEBUG
+                sdcard_traceWaitBegin(SDCARD_WRITE_WAIT_STOP);
+#endif
+            }
+            break;
+        case SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_READ:
+readStopBusy:
+            if (sdcard_controlByte(idleByte) == idleByte) {
+#ifdef AFATFS_DEBUG
+                sdcard_traceWaitEnd();
+                sdcard_readStopComplete();
+#endif
+                sdcard.multiRead = false;
+                if (sdcard.pendingOperation.buffer) {
+                    sdcard_completeOperation(!sdcard.readFailed);
+                } else {
+#ifdef AFATFS_DEBUG
+                    sdcard_readSessionEnd(!sdcard.readFailed);
+#endif
+                    sdcard_asyncState(SDCARD_STATE_READY);
+                    sdcard_deselect();
+                }
+            }
+            break;
+        default:
+            break;
     }
-    sdcard.pendingOperation.buffer = NULL;
-    if (sdcard.initialized && sdcard.multiRead && sdcard.state == SDCARD_STATE_READY) {
-        sdcard_endReadBlocks();
-        sdcard_drainOperation();
-    }
-    sdcard.multiReadBlocksRemain = 0;
-    sdcard_deselect();
+    return sdcard.state == SDCARD_STATE_READY && !work->release;
 }
 
 static bool sdcard_validRange(uint32_t first, uint32_t count)
@@ -592,15 +1163,19 @@ static bool sdcard_validRange(uint32_t first, uint32_t count)
         count <= sdcard.numBlocks - first;
 }
 
-// An idle state between sectors can still own a CMD18/CMD25 stream. Stop a
-// conflicting stream and let the caller retry after poll has completed its stop.
 static inline bool sdcard_prepareSession(bool writing, uint32_t blockIndex)
 {
     if (sdcard.multiWrite && (!writing || blockIndex != sdcard.multiWriteNextBlock)) {
+#ifdef AFATFS_DEBUG
+        sdcard_traceStopReason(writing ? SDCARD_WRITE_STOP_NONCONTIGUOUS : SDCARD_WRITE_STOP_READ_SWITCH);
+#endif
         sdcard_endWriteBlocks();
         return false;
     }
     if (sdcard.multiRead && (writing || blockIndex != sdcard.multiReadNextBlock)) {
+#ifdef AFATFS_DEBUG
+        sdcard_readStopReason(writing ? SDCARD_READ_STOP_WRITE_SWITCH : SDCARD_READ_STOP_NONCONTIGUOUS);
+#endif
         sdcard_endReadBlocks();
         return false;
     }
@@ -617,30 +1192,35 @@ static void sdcard_queueOperation(
     sdcard.offset = 0;
     sdcard.checksum = 0;
     sdcard.writing = writing;
+#ifdef AFATFS_DEBUG
+    if (!writing) {
+        sdcard_readQueued();
+    }
+#endif
+    sdcard.operationStarted = false;
     sdcard.state = writing ? (sdcard.multiWrite ? SDCARD_STATE_SENDING_WRITE : SDCARD_STATE_WRITE_COMMAND)
                             : (sdcard.multiRead ? SDCARD_STATE_READING : SDCARD_STATE_READ_COMMAND);
     if (!writing && sdcard.multiRead) {
-        sdcard.operationStartTime = sdcardSpi_millis();
+#ifdef AFATFS_DEBUG
+        sdcard_traceWaitBegin(SDCARD_WRITE_WAIT_READ_TOKEN);
+#endif
     }
-    sdcardSpi_poll(); //Start now
 }
 
-static bool sdcardSpi_readBlock(
-    uint32_t blockIndex, uint8_t *buffer, sdcard_operationCompleteCallback_c callback, uint32_t callbackData)
-{
-    if (!buffer || !sdcard_validRange(blockIndex, 1) || sdcard.state != SDCARD_STATE_READY) {
-        return false;
-    }
-    if (!sdcard_prepareSession(false, blockIndex)) {
-        return false;
-    }
-    if (sdcard.multiReadBlocksRemain && blockIndex != sdcard.multiReadNextBlock) {
-        sdcard.multiReadBlocksRemain = 0;
-    }
-    sdcard_queueOperation(blockIndex, buffer, callback, callbackData, false);
-    return true;
-}
-
+/**
+ * Write the 512-byte block from the given buffer into the block with the given index.
+ *
+ * If the write does not complete immediately, your callback will be called later. If the write was successful, the
+ * buffer pointer will be the same buffer you originally passed in, otherwise the buffer will be set to NULL.
+ *
+ * Returns:
+ *     SDCARD_OPERATION_IN_PROGRESS - Your buffer is currently being transmitted to the card and your callback will be
+ *                                    called later to report the completion. The buffer pointer must remain valid until
+ *                                    that time.
+ *     SDCARD_OPERATION_SUCCESS     - Your buffer has been transmitted to the card now.
+ *     SDCARD_OPERATION_BUSY        - The card is already busy and cannot accept your write
+ *     SDCARD_OPERATION_FAILURE     - Your write was rejected by the card, card will be reset
+ */
 static sdcardOperationStatus_e sdcardSpi_writeBlock(
     uint32_t blockIndex, uint8_t *buffer, sdcard_operationCompleteCallback_c callback, uint32_t callbackData)
 {
@@ -658,6 +1238,19 @@ static sdcardOperationStatus_e sdcardSpi_writeBlock(
     return SDCARD_OPERATION_IN_PROGRESS;
 }
 
+/**
+ * Begin writing a series of consecutive blocks beginning at the given block index. This will allow (but not require)
+ * the SD card to pre-erase the number of blocks you specifiy, which can allow the writes to complete faster.
+ *
+ * Afterwards, just call sdcard_writeBlock() as normal to write those blocks consecutively.
+ *
+ * It's okay to abort the multi-block write at any time by writing to a non-consecutive address, or by performing a read.
+ *
+ * Returns:
+ *     SDCARD_OPERATION_SUCCESS     - Multi-block write has been queued
+ *     SDCARD_OPERATION_BUSY        - The card is already busy and cannot accept your write
+ *     SDCARD_OPERATION_FAILURE     - A fatal error occured, card will be reset
+ */
 static sdcardOperationStatus_e sdcardSpi_beginWriteBlocks(uint32_t blockIndex, uint32_t blockCount)
 {
     if (!sdcard_validRange(blockIndex, blockCount)) {
@@ -673,17 +1266,106 @@ static sdcardOperationStatus_e sdcardSpi_beginWriteBlocks(uint32_t blockIndex, u
         return SDCARD_OPERATION_SUCCESS;
     }
     sdcard.multiReadBlocksRemain = 0;
-    // Do not send speculative ACMD23/pre-erase for metadata sectors.
-    if (sdcard_sendCommand(SDCARD_COMMAND_WRITE_MULTIPLE_BLOCK, sdcard_commandAddress(blockIndex))) {
-        sdcard_completeOperation(false);
-        return SDCARD_OPERATION_FAILURE;
-    }
     sdcard.multiWriteNextBlock = blockIndex;
     sdcard.multiWriteBlocksRemain = blockCount;
-    sdcard.multiWrite = true;
-    return SDCARD_OPERATION_SUCCESS;
+    sdcard.operationStarted = false;
+    sdcard.state = SDCARD_STATE_BEGIN_MULTIPLE_BLOCK_WRITE;
+    return SDCARD_OPERATION_IN_PROGRESS;
 }
 
+/**
+ * Read the 512-byte block with the given index into the given 512-byte buffer.
+ *
+ * When the read completes, your callback will be called. If the read was successful, the buffer pointer will be the
+ * same buffer you originally passed in, otherwise the buffer will be set to NULL.
+ *
+ * You must keep the pointer to the buffer valid until the operation completes!
+ *
+ * Returns:
+ *     true - The operation was successfully queued for later completion, your callback will be called later
+ *     false - The operation could not be started due to the card being busy (try again later).
+ */
+static bool sdcardSpi_readBlock(
+    uint32_t blockIndex, uint8_t *buffer, sdcard_operationCompleteCallback_c callback, uint32_t callbackData)
+{
+    if (!buffer || !sdcard_validRange(blockIndex, 1) || sdcard.state != SDCARD_STATE_READY) {
+        return false;
+    }
+    if (!sdcard_prepareSession(false, blockIndex)) {
+        return false;
+    }
+    if (sdcard.multiReadBlocksRemain && blockIndex != sdcard.multiReadNextBlock) {
+        sdcard.multiReadBlocksRemain = 0;
+    }
+    sdcard_queueOperation(blockIndex, buffer, callback, callbackData, false);
+    return true;
+}
+
+/**
+ * Returns true if the SD card has successfully completed its startup procedures.
+ */
+static bool sdcardSpi_isInitialized(void)
+{
+    return sdcard.initialized && sdcard.state != SDCARD_STATE_NOT_PRESENT;
+}
+
+
+#ifdef SDCARD_PROFILING
+
+static void sdcardSpi_setProfilerCallback(sdcard_profilerCallback_c callback)
+{
+    sdcard.profiler = callback;
+}
+
+#endif
+
+/**
+ * Detect if a SD card is physically present in the memory slot.
+ */
+bool sdcard_isInserted(void)
+{
+    return true;
+}
+
+bool sdcard_readBlock(uint32_t blockIndex, uint8_t *buffer,
+    sdcard_operationCompleteCallback_c callback, uint32_t callbackData)
+{
+    return sdcardSpi_readBlock(blockIndex, buffer, callback, callbackData);
+}
+
+sdcardOperationStatus_e sdcard_beginWriteBlocks(uint32_t blockIndex, uint32_t blockCount)
+{
+    return sdcardSpi_beginWriteBlocks(blockIndex, blockCount);
+}
+
+sdcardOperationStatus_e sdcard_writeBlock(uint32_t blockIndex, uint8_t *buffer,
+    sdcard_operationCompleteCallback_c callback, uint32_t callbackData)
+{
+    return sdcardSpi_writeBlock(blockIndex, buffer, callback, callbackData);
+}
+
+sdcardOperationStatus_e sdcard_finishWrites(void)
+{
+    return sdcard_endWriteBlocks();
+}
+
+bool sdcard_poll(void)
+{
+    return sdcardSpi_poll();
+}
+
+bool sdcard_isFunctional(void)
+{
+    return sdcardSpi_isFunctional();
+}
+
+bool sdcard_isInitialized(void)
+{
+    return sdcardSpi_isInitialized();
+}
+
+
+// Read sessions, lifecycle and counters added by the current library API.
 sdcardOperationStatus_e sdcard_beginReadBlocks(uint32_t blockIndex, uint32_t blockCount)
 {
     if (!sdcard_validRange(blockIndex, blockCount)) {
@@ -713,8 +1395,12 @@ sdcardOperationStatus_e sdcard_endReadBlocks(void)
     }
     sdcard.multiReadBlocksRemain = 0;
     if (sdcard.multiRead) {
+#ifdef AFATFS_DEBUG
+        sdcard_readStopReason(SDCARD_READ_STOP_EXPLICIT);
+#endif
         sdcard.readFailed = false;
         sdcard.state = SDCARD_STATE_STOP_READ_COMMAND;
+        sdcard.operationStarted = false;
         return SDCARD_OPERATION_IN_PROGRESS;
     }
     return SDCARD_OPERATION_SUCCESS;
@@ -726,93 +1412,11 @@ bool sdcard_isReadBlockInSequence(uint32_t blockIndex)
         sdcard.multiReadNextBlock == blockIndex;
 }
 
-static bool sdcard_fetchCSD(void)
-{
-    // The sdcard_sendCommand/token states already accepted this CSD. Only 16 data bytes
-    // and their CRC are transferred here; no wait loop or persistent buffer.
-    uint8_t csd[SDCARD_CSD_REGISTER_BYTES];
-    uint16_t checksum = 0;
-    for (unsigned index = 0; index < sizeof(csd); index++) {
-        csd[index] = xchg_spi(idleByte);
-        checksum = crc16(checksum, csd[index]);
-    }
-    uint16_t received = (uint16_t)(xchg_spi(idleByte)) << 8;
-    received |= xchg_spi(idleByte);
-    if (checksum != received || !(csd[15] & 1)) {
-        return false;
-    }
-    uint64_t sectors;
-    if ((csd[0] >> 6) == 1 && sdcard.highCapacity) {
-        uint32_t size = ((uint32_t)(csd[7] & 0x3F) << 16) | ((uint32_t)(csd[8]) << 8) | csd[9];
-        sectors = ((uint64_t)(size) + 1) * 1024;
-    } else if ((csd[0] >> 6) == 0 && !sdcard.highCapacity) {
-        uint32_t size =
-            ((uint32_t)(csd[6] & 3) << 10) | ((uint32_t)(csd[7]) << 2) | (csd[8] >> 6);
-        unsigned multiplier = ((csd[9] & 3) << 1) | (csd[10] >> 7);
-        uint64_t bytes = ((uint64_t)(size) + 1) << (multiplier + 2 + (csd[5] & 0x0F));
-        if (bytes > UINT32_MAX) {
-            return false; // SDSC sdcard_sendCommand byte addresses must fit uint32_t.
-        }
-        sectors = bytes / FAT_SUPPORTED_SECTOR_SIZE;
-    } else {
-        return false;
-    }
-    if (!sectors || sectors > UINT32_MAX) {
-        return false;
-    }
-    sdcard.numBlocks = (uint32_t)(sectors);
-    return true;
-}
-
-static void sdcard_failInitialization(void)
-{
-    sdcard_deselect();
-    sdcardSpi_portEnd();
-    sdcard.state = SDCARD_STATE_NOT_PRESENT;
-}
-
-
-bool sdcardSpi_init(void)
-{
-    // Start only. sdcard_poll() owns initialization and reports readiness later.
-    if (sdcard.initialized ||
-        (sdcard.state > SDCARD_STATE_NOT_PRESENT && sdcard.state < SDCARD_STATE_READY)) {
-        return false;
-    }
-    memset(&sdcard, 0, sizeof(sdcard));
-    sdcardSpi_portInit();
-    // Dedicated bus: selection never reconfigures SPI or ends the transaction.
-    FCLK_SLOW();
-    sdcard.state = SDCARD_STATE_RESET;
-    return true;
-}
-
-bool sdcard_isInitialized(void)
-{
-    return sdcard.initialized && sdcard.state != SDCARD_STATE_NOT_PRESENT;
-}
-
-#ifdef AFATFS_DEBUG
-bool sdcard_isWaitingForCard(void)
-{
-    return sdcard.initialized && (sdcard.state == SDCARD_STATE_READING ||
-        sdcard.state == SDCARD_STATE_WRITE_RESPONSE || sdcard.state == SDCARD_STATE_WAITING_FOR_WRITE ||
-        sdcard.state == SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_READ ||
-        sdcard.state == SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_WRITE);
-}
-
-#endif
-
 void sdcardSpi_shutdown(void)
 {
     sdcard_reset();
     sdcardSpi_portEnd();
     sdcard.initialized = false;
-}
-
-bool sdcard_isFunctional(void)
-{
-    return sdcard.state != SDCARD_STATE_NOT_PRESENT;
 }
 
 uint32_t sdcard_getBlockCount(void)
@@ -830,31 +1434,12 @@ uint32_t sdcard_getWriteCount(void)
     return sdcard.writes;
 }
 
-bool sdcard_readBlock(uint32_t blockIndex, uint8_t *buffer,
-    sdcard_operationCompleteCallback_c callback, uint32_t callbackData)
+#if defined(AFATFS_DEBUG)
+bool sdcard_isWaitingForCard(void)
 {
-    return sdcardSpi_readBlock(blockIndex, buffer, callback, callbackData);
-}
-
-sdcardOperationStatus_e sdcard_beginWriteBlocks(uint32_t blockIndex, uint32_t blockCount)
-{
-    return sdcardSpi_beginWriteBlocks(blockIndex, blockCount);
-}
-
-sdcardOperationStatus_e sdcard_writeBlock(uint32_t blockIndex, uint8_t *buffer,
-    sdcard_operationCompleteCallback_c callback, uint32_t callbackData)
-{
-    return sdcardSpi_writeBlock(blockIndex, buffer, callback, callbackData);
-}
-
-bool sdcard_poll(void)
-{
-    return sdcardSpi_poll();
-}
-
-#ifdef SDCARD_PROFILING
-static void sdcardSpi_setProfilerCallback(sdcard_profilerCallback_c callback)
-{
-    sdcard.profiler = callback;
+    return sdcard.initialized && (sdcard.state == SDCARD_STATE_READING ||
+        sdcard.state == SDCARD_STATE_WRITE_RESPONSE || sdcard.state == SDCARD_STATE_WAITING_FOR_WRITE ||
+        sdcard.state == SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_READ ||
+        sdcard.state == SDCARD_STATE_STOPPING_MULTIPLE_BLOCK_WRITE);
 }
 #endif
