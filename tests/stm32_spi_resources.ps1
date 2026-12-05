@@ -8,13 +8,13 @@ param([string]$Before = 'tests/build/spi-cpu-optimization/cmd18-before.cpp',
       [switch]$CompileHalSpi,
       [ValidateSet(0, 1)][int]$DataCrc = 0)
 $ErrorActionPreference = 'Stop'
-$metadataPath = 'examples/sd_benchmark/.pio/build/STM32F446RE/idedata.json'
+$metadataPath = 'examples/SPI/.pio/build/STM32F446RE/idedata.json'
 if (Test-Path $metadataPath) {
     $metadata = Get-Content $metadataPath -Raw | ConvertFrom-Json
 } else {
     # Use the locally generated board/editor configuration without invoking
     # PlatformIO or downloading/changing the user's environment.
-    $editor = ((Get-Content examples/sd_benchmark/.vscode/c_cpp_properties.json -Raw) -replace '(?m)^\s*//.*$', '') |
+    $editor = ((Get-Content examples/SPI/.vscode/c_cpp_properties.json -Raw) -replace '(?m)^\s*//.*$', '') |
         ConvertFrom-Json
     $configuration = $editor.configurations[0]
     $metadata = [pscustomobject]@{
@@ -45,10 +45,10 @@ if ($Production) {
 $common += "-DSDCARD_USE_DATA_CRC=$DataCrc"
 $sources = [ordered]@{
     before = $Before
-    after = 'examples/sd_benchmark/diskio.c'
-    stm32_port = 'examples/sd_benchmark/stm32_spi_port.cpp'
-    benchmark_card = 'examples/sd_benchmark/benchmark_card.c'
-    benchmark = 'examples/sd_benchmark/benchmark.cpp'
+    after = 'examples/SPI/diskio.c'
+    stm32_port = 'examples/SPI/stm32_spi_port.cpp'
+    benchmark_card = 'examples/SPI/benchmark_card.c'
+    benchmark = 'examples/SPI/benchmark.cpp'
     SPI = "$framework/libraries/SPI/src/SPI.cpp"
     spi_com = "$framework/libraries/SPI/src/utility/spi_com.c"
     wiring_digital = "$framework/cores/arduino/wiring_digital.c"

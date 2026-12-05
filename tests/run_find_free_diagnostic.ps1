@@ -23,4 +23,8 @@ foreach ($profile in @('off', 'on')) {
     if ($LASTEXITCODE) { throw "Bitmap scan compilation failed: $profile" }
     & "$root/scan.exe"
     if ($LASTEXITCODE) { throw "Bitmap scan regression failed: $profile" }
+    & cmd /c "`"$vcvars`" >nul && cl /nologo /std:c11 /O2 /W3 /WX /D_CRT_SECURE_NO_WARNINGS $flags /I`"$configuration`" /Ilib tests/exfat_cache_preference.c lib/fat_standard.c /Fo`"$root/`" /Fe`"$root/cache.exe`" /link /INCREMENTAL:NO" *> "$root/cache-build.log"
+    if ($LASTEXITCODE) { throw "Cache preference compilation failed: $profile" }
+    & "$root/cache.exe"
+    if ($LASTEXITCODE) { throw "Cache preference regression failed: $profile" }
 }

@@ -1162,3 +1162,42 @@ Check source-level documentation coverage with:
 ```text
 python tests/check_monolith_docs.py
 ```
+
+## Optional asynchronous vector I/O
+
+Set `AFATFS_USE_VECTOR_IO=1` globally to enable the filesystem-owned vector
+cache policy. The backend must implement `sdcard_readBlocks` and
+`sdcard_writeBlocks` using the asynchronous buffer contract in `lib/sdcard.h`.
+Legacy backends leave this option disabled and need no new entry points.
+Keep `AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT` enabled for grouped writes and
+`AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT` enabled for bounded read-ahead.
+
+`AFATFS_IO_BATCH_SECTORS` sets the maximum number of sectors submitted at once
+(default 8, range 1–511); temporary descriptor arrays are bounded by the smaller
+of this limit and `AFATFS_NUM_CACHE_SECTORS`. The backend must accept at least
+this configured limit. `AFATFS_CACHE_ALIGNMENT` controls alignment of existing
+cache and scratch storage (default 4 bytes); set it to 32 for Cortex-M7 DMA
+cache maintenance. Buffers must reside in backend-accessible memory.
+
+The filesystem selects cache victims, gathers timestamp-ordered payload writes,
+limits read-ahead to verified contiguous extents, and preserves metadata
+durability barriers. Write placement prioritizes contiguous DMA windows: clean,
+unlocked and unretained metadata, including the exFAT allocation bitmap, may
+be evicted immediately instead of waiting for another data page's acknowledgement.
+Metadata is read again when needed. Dirty, in-flight, locked and retained pages
+remain protected. Read-ahead never consumes a resident bitmap page merely to
+expand a speculative read batch.
+
+The backend receives only sectors and existing buffer pointers. It copies the
+temporary pointer list, starts I/O, and reports completion later from polling.
+It may split scattered buffers into contiguous DMA segments without copying
+payload. It must never complete inline or inspect filesystem cache descriptors.
+Cache placement and batching require no source rewriting in an integration.
+
+With eight total cache pages, sequential full-sector writes can reuse a clean
+bitmap slot to form an eight-sector DMA batch. Durability barriers and owned
+pages may still split batches; throughput remains dependent on the card.
+
+Run `tests/run_vector_io.ps1` for eight-sector placement, metadata reuse,
+read-ahead, ownership and busy/failure regression coverage. The STM32 SDIO
+integration also exercises the original library source directly with delayed DMA.

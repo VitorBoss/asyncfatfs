@@ -97,6 +97,7 @@ void sdcardSpi_preInit(void);
 bool sdcard_isInserted(void);
 sdcardOperationStatus_e sdcard_finishWrites(void);
 bool sdcardSpi_init(void);
+bool sdcardSpi_initWithDma(bool enabled);
 void sdcardSpi_shutdown(void);
 bool sdcard_isFunctional(void);
 bool sdcard_isInitialized(void);

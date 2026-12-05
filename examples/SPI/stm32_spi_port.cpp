@@ -77,12 +77,30 @@ static HAL_StatusTypeDef sdcardSpi_dataSize(uint32_t size)
     return result;
 }
 
+#if defined(STM32F4xx) || defined(SDCARD_SPI_DMA_MODEL)
+#include "stm32_spi_dma.inc"
+#else
+bool sdcardSpi_configureDma(bool enabled)
+{
+    return !enabled;
+}
+#endif
+
 void sdcardSpi_abortTransfer(void)
 {
     NVIC_DisableIRQ(SPI2_IRQn);
     HAL_StatusTypeDef restored = HAL_OK;
     if (SD_SPI.getHandle()->Instance != NULL) {
+#if defined(STM32F4xx) || defined(SDCARD_SPI_DMA_MODEL)
+        if (spiDmaLinked) {
+            NVIC_DisableIRQ(DMA1_Stream3_IRQn);
+            NVIC_DisableIRQ(DMA1_Stream4_IRQn);
+        }
+#endif
         HAL_SPI_Abort(SD_SPI.getHandle());
+#if defined(STM32F4xx) || defined(SDCARD_SPI_DMA_MODEL)
+        sdcardSpi_dmaAbort();
+#endif
         restored = sdcardSpi_dataSize(SPI_DATASIZE_8BIT);
     }
     NVIC_ClearPendingIRQ(SPI2_IRQn);
@@ -112,6 +130,9 @@ void sdcardSpi_portEnd(void)
 {
     sdcardSpi_abortTransfer();
     NVIC_DisableIRQ(SPI2_IRQn);
+#if defined(STM32F4xx) || defined(SDCARD_SPI_DMA_MODEL)
+    sdcardSpi_dmaEnd();
+#endif
     if (SD_SPI.getHandle()->Instance != NULL) {
         SD_SPI.end();
     }
@@ -358,6 +379,20 @@ bool sdcardSpi_startTransfer(const uint8_t *transmit, uint8_t *receive, uint16_t
     spiTraceStarted = micros();
 #endif
     spiWorkspace.transferState = SPI_TRANSFER_ACTIVE;
+#if defined(STM32F4xx) || defined(SDCARD_SPI_DMA_MODEL)
+    if (spiDmaEnabled && count == SDCARD_BLOCK_SIZE && (!transmit || !receive)) {
+        spiWorkspace.normalizeWithCrc = false;
+        HAL_StatusTypeDef result = sdcardSpi_dataSize(SPI_DATASIZE_8BIT);
+        if (result == HAL_OK) {
+            result = sdcardSpi_dmaStart(transmit, receive, count);
+        }
+        if (result != HAL_OK) {
+            spiWorkspace.transferState = SPI_TRANSFER_FAILED;
+        }
+        NVIC_EnableIRQ(SPI2_IRQn);
+        return result == HAL_OK;
+    }
+#endif
     // Sector TX borrows an existing aligned halfword as its final RX sink;
     // commands and explicit full duplex retain their original 8-bit path.
     bool words = (transmit && !receive && count == SDCARD_BLOCK_SIZE) ||
@@ -487,6 +522,12 @@ extern "C" void SPI2_IRQHandler(void)
 int sdcardSpi_transferStatus(void)
 {
     if (spiWorkspace.transferState == SPI_TRANSFER_COMPLETE) {
+#if defined(STM32F4xx) || defined(SDCARD_SPI_DMA_MODEL)
+        if (spiDmaLinked && (HAL_DMA_GetState(&spiDmaReceive) == HAL_DMA_STATE_BUSY ||
+            HAL_DMA_GetState(&spiDmaTransmit) == HAL_DMA_STATE_BUSY)) {
+            return 0;
+        }
+#endif
 #ifdef AFATFS_DEBUG
         uint32_t finishStarted = micros();
 #endif

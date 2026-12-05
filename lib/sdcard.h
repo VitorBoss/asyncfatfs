@@ -106,6 +106,24 @@ sdcardOperationStatus_e sdcard_writeBlock(
     uint32_t blockIndex, uint8_t *buffer, sdcard_operationCompleteCallback_c callback, uint32_t callbackData);
 
 /**
+ * Optional AFATFS_USE_VECTOR_IO interface: one existing 512-byte cache buffer
+ * per consecutive sector. The filesystem selects pages and durability order;
+ * the backend may split scatter buffers into physically contiguous DMA runs.
+ * Copy the pointer array on submission; it is temporary. IN_PROGRESS accepts
+ * every buffer and schedules one callback per sector, in order, from a later
+ * sdcard_poll(), never inline or from an interrupt. SUCCESS is not supported.
+ * BUSY/FAILURE accepts no buffers and schedules no callbacks. A failed accepted
+ * batch must report NULL for every buffer whose validity is not guaranteed.
+ * Each successful callback preserves the corresponding pointer and callbackData.
+ * No buffer may be accessed after its callback; reset cancels ownership before
+ * returning. Respect AFATFS_IO_BATCH_SECTORS and AFATFS_CACHE_ALIGNMENT.
+ */
+sdcardOperationStatus_e sdcard_readBlocks(uint32_t blockIndex, uint8_t *const buffers[], uint32_t blockCount,
+    sdcard_operationCompleteCallback_c callback, uint32_t callbackData);
+sdcardOperationStatus_e sdcard_writeBlocks(uint32_t blockIndex, uint8_t *const buffers[], uint32_t blockCount,
+    sdcard_operationCompleteCallback_c callback, uint32_t callbackData);
+
+/**
  * Will be called by afatfs_poll() periodically for the SD card to perform in-progress transfers.
  *
  * Returns true if the card is ready to accept new commands.

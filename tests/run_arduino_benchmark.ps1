@@ -1,7 +1,9 @@
 param([string]$OutputDirectory = 'tests/build/arduino-benchmark',
       [string[]]$Profiles = @('native', 'preallocated', 'multi'),
       [int]$FileSizeMegabytes = 1,
-      [switch]$DebugDiagnostics)
+      [switch]$DebugDiagnostics,
+      [ValidateSet(0, 1)][int]$DataCrc = 0,
+      [switch]$UseDma)
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
@@ -11,7 +13,8 @@ try {
     $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     $vcvars = Join-Path $visualStudio 'VC/Auxiliary/Build/vcvars64.bat'
     $debugFlags = if ($DebugDiagnostics) { '/DAFATFS_DEBUG' } else { '' }
-    & cmd /c "`"$vcvars`" >nul && cl /nologo /std:c11 /O2 /W3 /WX /c $debugFlags /Ilib tests/arduino_spi_driver.c examples/sd_benchmark/benchmark_card.c /Fo`"$root/`"" *> "$root/driver-c-build.log"
+    $debugFlags += " /DSDCARD_USE_DATA_CRC=$DataCrc /DBENCH_SPI_DMA=$([int]$UseDma.IsPresent)"
+    & cmd /c "`"$vcvars`" >nul && cl /nologo /std:c11 /O2 /W3 /WX /c $debugFlags /Ilib tests/arduino_spi_driver.c examples/SPI/benchmark_card.c /Fo`"$root/`"" *> "$root/driver-c-build.log"
     if ($LASTEXITCODE) { throw 'C sector driver compilation failed.' }
     & cmd /c "`"$vcvars`" >nul && cl /nologo /std:c++14 /EHsc /O2 /W3 /WX $debugFlags /Itests/arduino_shim /Ilib tests/arduino_benchmark_backend.cpp `"$root/arduino_spi_driver.obj`" `"$root/benchmark_card.obj`" /Fo`"$root/backend.obj`" /Fe`"$root/backend.exe`" /link /INCREMENTAL:NO" *> "$root/backend-build.log"
     if ($LASTEXITCODE) { throw 'Sector bridge compilation failed.' }

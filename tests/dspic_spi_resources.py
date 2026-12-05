@@ -14,7 +14,7 @@ root.mkdir(parents=True, exist_ok=True)
 compiler = 'C:/Program Files/Microchip/xc16/v2.10/bin/xc16-gcc.exe'
 sources = {
     'port': 'ports/dspic33e/sdcard_spi_port.c',
-    'driver': 'examples/sd_benchmark/diskio.c',
+    'driver': 'examples/SPI/diskio.c',
     'library': 'lib/asyncfatfs.c',
     'fat': 'lib/fat_standard.c',
 }
@@ -23,7 +23,7 @@ for short in (False, True):
     for crc in (0, 1):
         profile = root / f'{"short" if short else "normal"}-crc{crc}'
         profile.mkdir(exist_ok=True)
-        flags = ['-mcpu=33EP512MU814', '-std=c99', '-Os', '-Ilib', '-Iexamples/sd_benchmark',
+        flags = ['-mcpu=33EP512MU814', '-std=c99', '-Os', '-Ilib', '-Iexamples/SPI',
                  '-Iports/dspic33e', '-DAFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT=2',
                  '-DAFATFS_READ_SESSION_QUERY=1', f'-DSDCARD_USE_DATA_CRC={crc}']
         if short:

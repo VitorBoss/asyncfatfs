@@ -45,7 +45,7 @@ static uint8_t afatfs_findFreeDiagnosticPhase(const afatfsFile_t *file)
         (offset % afatfs_clusterSize()) / FAT_SUPPORTED_SECTOR_SIZE);
     bool reusable = false;
     bool preferred = false;
-    bool releasedDirty = false;
+    bool pendingReusableData = false;
     for (unsigned index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
         const afatfsCacheBlockDescriptor_t *entry = &afatfs.cacheDescriptor[index];
         if (entry->sectorIndex == sector && entry->state != AFATFS_CACHE_STATE_EMPTY) {
@@ -58,14 +58,15 @@ static uint8_t afatfs_findFreeDiagnosticPhase(const afatfsFile_t *file)
         } else if (entry->state == AFATFS_CACHE_STATE_IN_SYNC && !entry->locked && !entry->retainCount) {
             reusable = true;
             preferred |= entry->discardable;
-        } else if (entry->state == AFATFS_CACHE_STATE_DIRTY && !entry->locked && entry->discardable) {
-            releasedDirty = true;
+        } else if ((entry->state == AFATFS_CACHE_STATE_DIRTY || entry->state == AFATFS_CACHE_STATE_WRITING) &&
+            !entry->locked && !entry->retainCount && entry->discardable) {
+            pendingReusableData = true;
         }
     }
     if (afatfs.cacheFlushInProgress) {
         return AFATFS_WRITE_PHASE_FIND_CACHE_FLUSH;
     }
-    if (!reusable || (!preferred && releasedDirty)) {
+    if (!reusable || (!preferred && pendingReusableData)) {
         return AFATFS_WRITE_PHASE_FIND_CACHE_PRESSURE;
     }
     // Includes waiting to submit the missing page, not only an active read.

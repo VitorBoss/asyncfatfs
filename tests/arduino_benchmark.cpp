@@ -12,7 +12,7 @@ uint32_t benchmarkFixtureWrites(void);
 
 uint64_t benchmarkClock;
 BenchmarkSerial Serial;
-#include "../examples/sd_benchmark/benchmark.cpp"
+#include "../examples/SPI/benchmark.cpp"
 
 bool benchmarkBeginCard()
 {

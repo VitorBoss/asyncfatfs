@@ -1,5 +1,5 @@
 #include <assert.h>
-#include "../examples/sd_benchmark/sdcard_impl.h"
+#include "../examples/SPI/sdcard_impl.h"
 #include "../lib/asyncfatfs.c"
 
 static void flushCachePage(afatfsCacheBlockDescriptor_t *entry)

@@ -56,12 +56,14 @@ typedef struct {
 // Every port retains pointers until transferStatus completes. RX receives a
 // full sector; sector TX also submits all 512 bytes without waiting. CRC work
 // remains bounded to 256 bytes per poll in both directions.
-// Neither path adds a sector buffer or requires DMA.
+// Neither path adds a sector buffer; DMA is optional on supported ports.
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 void sdcardSpi_portInit(void);
+// Select only while initializing; return false when DMA is unsupported.
+bool sdcardSpi_configureDma(bool enabled);
 void sdcardSpi_portEnd(void);
 void sdcardSpi_setClock(uint32_t frequency);
 // Restore clock, mode 0, MSB-first and 8-bit control frames before a new owner

@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
-#include "../examples/sd_benchmark/sdcard_spi_port.h"
+#include "../examples/SPI/sdcard_spi_port.h"
 
 typedef struct {
     uint32_t SR;
@@ -13,9 +13,12 @@ typedef struct {
     uint16_t incoming;
     bool enabled;
 } SPI_TypeDef;
+typedef struct DMA_HandleTypeDef DMA_HandleTypeDef;
 typedef struct SPI_HandleTypeDef SPI_HandleTypeDef;
 struct SPI_HandleTypeDef {
     SPI_TypeDef *Instance;
+    DMA_HandleTypeDef *hdmarx;
+    DMA_HandleTypeDef *hdmatx;
     uint32_t configuration;
     struct {
         uint32_t DataSize;
@@ -140,21 +143,30 @@ static void digitalWrite(uint32_t pin, unsigned value)
 }
 static void NVIC_DisableIRQ(unsigned interrupt)
 {
-    assert(interrupt == SPI2_IRQn);
+    assert(interrupt == SPI2_IRQn || interrupt == 13 || interrupt == 14);
+    if (interrupt != SPI2_IRQn) {
+        return;
+    }
     interruptEnabled = false;
 }
 static void NVIC_EnableIRQ(unsigned interrupt)
 {
-    assert(interrupt == SPI2_IRQn);
+    assert(interrupt == SPI2_IRQn || interrupt == 13 || interrupt == 14);
+    if (interrupt != SPI2_IRQn) {
+        return;
+    }
     interruptEnabled = true;
 }
 static void NVIC_ClearPendingIRQ(unsigned interrupt)
 {
-    assert(interrupt == SPI2_IRQn);
+    assert(interrupt == SPI2_IRQn || interrupt == 13 || interrupt == 14);
+    if (interrupt != SPI2_IRQn) {
+        return;
+    }
 }
 static void NVIC_SetPriority(unsigned interrupt, unsigned priority)
 {
-    assert(interrupt == SPI2_IRQn && priority == 5);
+    assert((interrupt == SPI2_IRQn || interrupt == 13 || interrupt == 14) && priority == 5);
 }
 static uint32_t millis(void)
 {
@@ -350,7 +362,7 @@ class SPIClass {
     }
     void beginTransaction(SPISettings settings)
     {
-        if (cachedFrequency != settings.frequency) {
+        if (cachedFrequency != settings.frequency || !instance.handle.Instance) {
             spi_init(&instance, settings.frequency, SPI_MODE0_C, true, SPI_CONTROLLER_C);
             cachedFrequency = settings.frequency;
         }
@@ -421,8 +433,10 @@ static void mockWriteByte(SPI_HandleTypeDef *handle, uint8_t value)
 }
 #define SDCARD_SPI_WRITE_BYTE(handle, value) mockWriteByte(handle, value)
 #define SDCARD_SPI_WRITE_WORD(handle, value) mockWriteWord(handle, value)
+#include "stm32_spi_dma_model.inc"
+#define SDCARD_SPI_DMA_MODEL 1
 #define SDCARD_SPI_PORT_MODEL 1
-#include "../examples/sd_benchmark/stm32_spi_port.cpp"
+#include "../examples/SPI/stm32_spi_port.cpp"
 
 static unsigned finishInterrupts(unsigned delay = 1)
 {
@@ -848,5 +862,54 @@ int main(void)
     assert(frameChanges > 0);
     sdcardSpi_portEnd();
     assert(!interruptEnabled && !SD_SPI.getHandle()->Instance);
+    sdcardSpi_portInit();
+    assert(sdcardSpi_configureDma(true));
+    sdcardSpi_setClock(20000000);
+    assert(sdcardSpi_acquire(20000000));
+    sdcardSpi_chipSelect(true);
+    memset(sector, 0xA5, sizeof(sector));
+    assert(sdcardSpi_startTransfer(NULL, sector, sizeof(sector)));
+    assert(!sdcardSpi_configureDma(false));
+    assert(handle->Init.DataSize == SPI_DATASIZE_8BIT);
+    assert(sdcardSpi_transferStatus() == 0 && sector[0] == 0xA5);
+    DMA1_Stream3_IRQHandler(); // RX callback alone must not release TX ownership.
+    assert(sdcardSpi_transferStatus() == 0);
+    DMA1_Stream4_IRQHandler();
+    assert(sdcardSpi_transferStatus() == 1 && selected);
+    for (unsigned index = 0; index < sizeof(sector); index++) {
+        assert(sector[index] == wireByte(index));
+    }
+    assert(sdcardSpi_startTransfer(sector, NULL, sizeof(sector)));
+    DMA1_Stream4_IRQHandler();
+    assert(sdcardSpi_transferStatus() == 0);
+    DMA1_Stream3_IRQHandler();
+    assert(sdcardSpi_transferStatus() == 1 && dmaModelWrites == sizeof(sector));
+    for (unsigned index = 0; index < sizeof(sector); index++) {
+        assert(sector[index] == wireByte(index));
+    }
+    assert(sdcardSpi_startTransfer(NULL, sector, sizeof(sector)));
+    sdcardSpi_abortTransfer();
+    memset(sector, 0xA5, sizeof(sector));
+    DMA1_Stream3_IRQHandler();
+    DMA1_Stream4_IRQHandler();
+    assert(sector[0] == 0xA5 && sdcardSpi_transferStatus() == 0);
+    assert(sdcardSpi_startTransfer(NULL, sector, sizeof(sector)));
+    dmaModelError = true;
+    DMA1_Stream3_IRQHandler();
+    assert(sdcardSpi_transferStatus() == -1);
+    sdcardSpi_abortTransfer();
+    dmaModelError = false;
+    rejectStart = true;
+    assert(!sdcardSpi_startTransfer(NULL, sector, sizeof(sector)));
+    assert(sdcardSpi_transferStatus() == -1);
+    rejectStart = false;
+    sdcardSpi_abortTransfer();
+    uint8_t command[6] = {};
+    assert(sdcardSpi_startTransfer(command, NULL, sizeof(command)));
+    finishInterrupts();
+    sdcardSpi_portEnd();
+    assert(!handle->hdmarx && !handle->hdmatx);
+    assert(sdcardSpi_configureDma(false));
+    puts("SPI DMA: delayed RX/TX, exact bytes, IRQ order, ownership, error, abort, short IT commands and teardown passed.");
     return 0;
 }

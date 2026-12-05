@@ -1,5 +1,5 @@
 /* dsPIC33E adapter for the supplied SPI3 assembly engine. GPL-3.0-or-later;
- * see examples/sd_benchmark/LICENSE.sdcard. Protocol states stay in diskio.c.
+ * see examples/SPI/LICENSE.sdcard. Protocol states stay in diskio.c.
  */
 #include <string.h>
 #include "sdcard_spi_port.h"
@@ -56,6 +56,11 @@ bool spiIsBusy(void)
     return spiWorkspace.busAcquired || spiWorkspace.transferState == SPI_TRANSFER_ACTIVE ||
         (SDCARD_SPI_FLAGS & SDCARD_SPI_BUSY_MASK) || SPI3STATbits.SPITBF ||
         SPI3STATbits.SPIRBF || SDCARD_DSPIC_OTHER_BUSY();
+}
+
+bool sdcardSpi_configureDma(bool enabled)
+{
+    return !enabled;
 }
 
 void sdcardSpi_portInit(void)

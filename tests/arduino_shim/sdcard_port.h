@@ -1,6 +1,6 @@
 #pragma once
-#include "../../examples/sd_benchmark/sdcard_spi_port.h"
-#include "../../examples/sd_benchmark/benchmark_port.h"
+#include "../../examples/SPI/sdcard_spi_port.h"
+#include "../../examples/SPI/benchmark_port.h"
 
 #include "sdcard_async_port.inc"
 
@@ -13,6 +13,13 @@ bool spiIsBusy(void)
 {
     mockSpiBusyQueries++;
     return mockSpiBusy;
+}
+
+static bool mockDmaEnabled;
+bool sdcardSpi_configureDma(bool enabled)
+{
+    mockDmaEnabled = enabled;
+    return true;
 }
 
 void sdcardSpi_portInit(void)

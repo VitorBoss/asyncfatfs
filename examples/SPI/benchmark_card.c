@@ -2,9 +2,13 @@
 #include "sdcard_impl.h"
 #include "benchmark_port.h"
 
+#ifndef BENCH_SPI_DMA
+#define BENCH_SPI_DMA 0
+#endif
+
 bool benchmarkBeginCard(void)
 {
-    return sdcardSpi_init();
+    return sdcardSpi_initWithDma(BENCH_SPI_DMA != 0);
 }
 
 bool benchmarkCardReady(void)

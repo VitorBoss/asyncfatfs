@@ -26,9 +26,9 @@ void digitalWrite(uint32_t pin, unsigned value)
     }
 }
 
-#include "../examples/sd_benchmark/sdcard_impl.h"
+#include "../examples/SPI/sdcard_impl.h"
 #include "arduino_shim/sdcard_port.h"
-#include "../examples/sd_benchmark/benchmark.cpp"
+#include "../examples/SPI/benchmark.cpp"
 
 static void checkWriteDiagnostics()
 {

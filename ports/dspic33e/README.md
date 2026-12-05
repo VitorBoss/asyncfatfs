@@ -10,10 +10,10 @@ CRC opcional, persistência e sessões CMD18/CMD25 continuam no `diskio.c` atual
 Compile como C:
 
 - `ports/dspic33e/sdcard_spi_port.c`, em lugar de `stm32_spi_port.cpp`;
-- `examples/sd_benchmark/diskio.c`;
+- `examples/SPI/diskio.c`;
 - `lib/asyncfatfs.c` e `lib/fat_standard.c`.
 
-Adicione `ports/dspic33e`, `examples/sd_benchmark` e `lib` aos includes. Mantenha
+Adicione `ports/dspic33e`, `examples/SPI` e `lib` aos includes. Mantenha
 os headers e os includes de trace do exemplo acessíveis. A interface Arduino
 do benchmark não é necessária. Preserve o motor assembly e suas variáveis
 existentes; não crie outra definição para `_SPI3Interrupt`.

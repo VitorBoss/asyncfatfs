@@ -1,5 +1,5 @@
 #pragma once
-#include "../../examples/sd_benchmark/sdcard_standard.h"
+#include "../../examples/SPI/sdcard_standard.h"
 #include <array>
 #include <cassert>
 #include <cstdint>

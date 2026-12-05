@@ -69,11 +69,11 @@
 
 #ifdef _MSC_VER
 #define AFATFS_WEAK
-#define AFATFS_ALIGNED __declspec(align(4))
+#define AFATFS_ALIGNED __declspec(align(AFATFS_CACHE_ALIGNMENT))
 #define AFATFS_INLINE __forceinline
 #else
 #define AFATFS_WEAK __attribute__((weak))
-#define AFATFS_ALIGNED __attribute__((aligned(4)))
+#define AFATFS_ALIGNED __attribute__((aligned(AFATFS_CACHE_ALIGNMENT)))
 #define AFATFS_INLINE __attribute__((always_inline)) inline
 #endif
 
@@ -1513,6 +1513,10 @@ static uint32_t afatfs_cachedWriteRunLength(int cacheIndex)
 }
 #endif
 
+#if AFATFS_USE_VECTOR_IO
+#include "asyncfatfs_cache_write_io.inc"
+#endif
+
 /**
  * @brief Submit one dirty cache page while preserving backend ownership until completion.
  *
@@ -1521,6 +1525,11 @@ static uint32_t afatfs_cachedWriteRunLength(int cacheIndex)
  */
 static void afatfs_cacheFlushSector(int cacheIndex)
 {
+#if AFATFS_USE_VECTOR_IO
+    if (afatfs_cacheIoFlushSectors(cacheIndex)) {
+        return;
+    }
+#endif
     afatfsCacheBlockDescriptor_t *cacheDescriptor = &afatfs.cacheDescriptor[cacheIndex];
 
 #ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
@@ -1596,25 +1605,6 @@ static afatfsCacheBlockDescriptor_t *afatfs_findCacheSector(uint32_t sectorIndex
     return NULL;
 }
 
-#ifdef ASYNCFS_ENABLE_EXFAT
-#ifdef _MSC_VER
-__declspec(noinline)
-#else
-__attribute__((noinline))
-#endif
-static bool afatfs_exfatHasReleasedWriterData(void)
-{
-    // Keep this bounded scan out of the inlined allocator's stack frame.
-    for (unsigned index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
-        const afatfsCacheBlockDescriptor_t *entry = &afatfs.cacheDescriptor[index];
-        if (entry->state == AFATFS_CACHE_STATE_DIRTY && !entry->locked && entry->discardable) {
-            return true;
-        }
-    }
-    return false;
-}
-#endif
-
 /**
  * @brief Find a cached sector or select an eligible replacement without evicting owned pages.
  *
@@ -1668,7 +1658,13 @@ static AFATFS_INLINE int afatfs_allocateCacheSector(LBA_t sectorIndex, uint8_t *
 
         switch (afatfs.cacheDescriptor[i].state) {
             case AFATFS_CACHE_STATE_EMPTY:
+#if AFATFS_USE_VECTOR_IO
+                if (emptyIndex < 0) {
+                    emptyIndex = i;
+                }
+#else
                 emptyIndex = i;
+#endif
                 break;
             case AFATFS_CACHE_STATE_IN_SYNC:
                 // Is this a synced sector that we could evict from the cache?
@@ -1696,16 +1692,6 @@ static AFATFS_INLINE int afatfs_allocateCacheSector(LBA_t sectorIndex, uint8_t *
         allocateIndex = -1;
     }
 
-#ifdef ASYNCFS_ENABLE_EXFAT
-    if (allocateIndex >= 0 && emptyIndex < 0 &&
-        afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT &&
-        !afatfs.cacheDescriptor[allocateIndex].discardable && afatfs_exfatHasReleasedWriterData()) {
-        // Keep allocation metadata (bitmap, FAT or directory) while released
-        // writer data can make room after its ACK. This is a soft preference:
-        // without flushable data, allow eviction so small caches make progress.
-        return -1;
-    }
-#endif
 #ifdef AFATFS_PIPELINE_ALLOCATION
     if (allocateIndex >= 0 && emptyIndex < 0 && afatfs.batchDirtyMarked &&
         afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT32 && afatfs.sectorsPerCluster == 1 &&
@@ -2152,6 +2138,34 @@ static int afatfs_findReadCacheSector(LBA_t physicalSectorIndex)
     return -1;
 }
 
+#if AFATFS_USE_VECTOR_IO
+#include "asyncfatfs_cache_read_io.inc"
+
+// Placement hints are filesystem policy; backends only own submitted buffers.
+static int afatfs_allocateCacheSectorForIo(LBA_t sectorIndex, uint8_t **mirrorBuffer, uint8_t sectorFlags)
+{
+    int duplicateIndex;
+    int selectedIndex = afatfs_cacheIoPayloadSlot(sectorIndex, sectorFlags, &duplicateIndex);
+    if (selectedIndex == AFATFS_CACHE_IO_RETRY) {
+        return -1;
+    }
+    if (selectedIndex < 0) {
+        return afatfs_allocateCacheSector(sectorIndex, mirrorBuffer);
+    }
+    if (duplicateIndex >= 0) {
+#ifdef AFATFS_DEBUG
+        afatfs_findTraceReplace(duplicateIndex, UINT32_MAX);
+#endif
+        afatfs_cacheSectorInit(&afatfs.cacheDescriptor[duplicateIndex], UINT32_MAX, false);
+    }
+#ifdef AFATFS_DEBUG
+    afatfs_findTraceReplace(selectedIndex, sectorIndex);
+#endif
+    afatfs_cacheSectorInit(&afatfs.cacheDescriptor[selectedIndex], sectorIndex, false);
+    return selectedIndex;
+}
+#endif
+
 /**
  * @brief Acquire a cached sector with the requested read, write, lock and retention semantics.
  *
@@ -2232,7 +2246,11 @@ static afatfsOperationStatus_e afatfs_cacheSector(
 #ifdef AFATFS_DEBUG
     afatfsFindStudy.requestFlags = sectorFlags;
 #endif
+#if AFATFS_USE_VECTOR_IO
+    int cacheSectorIndex = afatfs_allocateCacheSectorForIo(physicalSectorIndex, mirrorBuffer, sectorFlags);
+#else
     int cacheSectorIndex = afatfs_allocateCacheSector(physicalSectorIndex, mirrorBuffer);
+#endif
 
     if (cacheSectorIndex == -1) {
 #ifdef AFATFS_PIPELINE_ALLOCATION
@@ -2333,8 +2351,12 @@ static afatfsOperationStatus_e afatfs_cacheSector(
 #endif
                 }
 #endif
+#if AFATFS_USE_VECTOR_IO
+                if (afatfs_cacheIoReadSectors(cacheSectorIndex, physicalSectorIndex)) {
+#else
                 if (sdcard_readBlock(physicalSectorIndex, afatfs_cacheSectorGetMemory(cacheSectorIndex),
                         afatfs_sdcardReadComplete, afatfs_mediaGeneration)) {
+#endif
                     afatfs.cacheDescriptor[cacheSectorIndex].state = AFATFS_CACHE_STATE_READING;
                 }
                 return AFATFS_OPERATION_IN_PROGRESS;
@@ -2347,7 +2369,7 @@ static afatfsOperationStatus_e afatfs_cacheSector(
             // Fall through
 
         case AFATFS_CACHE_STATE_WRITING:
-#ifdef AFATFS_PIPELINE_ALLOCATION
+#if defined(AFATFS_PIPELINE_ALLOCATION) || AFATFS_USE_VECTOR_IO
             if ((sectorFlags & AFATFS_CACHE_WRITE) &&
                 afatfs.cacheDescriptor[cacheSectorIndex].state == AFATFS_CACHE_STATE_WRITING) {
                 return AFATFS_OPERATION_IN_PROGRESS;
@@ -3214,7 +3236,7 @@ static afatfsOperationStatus_e afatfs_FATFillWithPattern(
             return result;
         }
 
-#ifdef AFATFS_DEBUG_VERBOSE
+#if defined(AFATFS_DEBUG) && defined(AFATFS_DEBUG_VERBOSE)
         if (pattern == AFATFS_FAT_PATTERN_FREE) {
             fprintf(stderr, "Marking cluster %u to %u as free in FAT sector %u...\n", *startCluster, endCluster,
                 afatfs_fatSectorToPhysical(0, fatSectorIndex));
@@ -3324,7 +3346,7 @@ static afatfsOperationStatus_e afatfs_saveDirectoryEntry(afatfsFilePtr_t file, a
     result = afatfs_cacheSector(file->directoryEntryPos.sectorNumberPhysical, &sector,
         AFATFS_CACHE_READ | AFATFS_CACHE_WRITE | AFATFS_CACHE_METADATA, 0);
 
-#ifdef AFATFS_DEBUG_VERBOSE
+#if defined(AFATFS_DEBUG) && defined(AFATFS_DEBUG_VERBOSE)
     fprintf(stderr, "Saving directory entry to sector %u...\n", file->directoryEntryPos.sectorNumberPhysical);
 #endif
 
@@ -5137,6 +5159,11 @@ static AFATFS_INLINE uint8_t *afatfs_fileLockCursorSectorForWrite(afatfsFilePtr_
         uint8_t cacheFlags = AFATFS_CACHE_WRITE | AFATFS_CACHE_LOCK;
         if (file->type == AFATFS_FILE_TYPE_NORMAL) {
             cacheFlags |= AFATFS_CACHE_PAYLOAD;
+#if AFATFS_USE_VECTOR_IO
+            if (isFullSector) {
+                cacheFlags |= AFATFS_CACHE_FULL_OVERWRITE;
+            }
+#endif
         }
         uint32_t cursorOffsetInSector = file->cursorOffset % FAT_SUPPORTED_SECTOR_SIZE;
         uint32_t offsetOfStartOfSector = file->cursorOffset & ~((uint32_t)FAT_SUPPORTED_SECTOR_SIZE - 1);
@@ -5501,7 +5528,7 @@ bool afatfs_fGetFileInfo(afatfsFilePtr_t file, fatDirectoryEntry_t **entry)
 
         result = afatfs_cacheSector(file->directoryEntryPos.sectorNumberPhysical, &sector, AFATFS_CACHE_READ, 0);
 
-#ifdef AFATFS_DEBUG_VERBOSE
+#if defined(AFATFS_DEBUG) && defined(AFATFS_DEBUG_VERBOSE)
         fprintf(stderr, "Reading directory entry to sector %u...\n", file->directoryEntryPos.sectorNumberPhysical);
 #endif
 
@@ -8320,7 +8347,11 @@ void afatfs_poll()
         }
 #ifdef AFATFS_HAS_JOURNAL_ENGINE
         afatfs_journalPoll();
-        if (!afatfs_deferBackgroundFlush()) {
+        if (!afatfs_deferBackgroundFlush()
+#if AFATFS_USE_VECTOR_IO
+            && !afatfs_cacheIoDeferPayloadFlush()
+#endif
+        ) {
             afatfs_flushCache();
         }
 #elif defined(AFATFS_PIPELINE_ALLOCATION)

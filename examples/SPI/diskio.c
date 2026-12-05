@@ -699,6 +699,11 @@ static void sdcard_failInitialization(void)
 
 bool sdcardSpi_init(void)
 {
+    return sdcardSpi_initWithDma(false);
+}
+
+bool sdcardSpi_initWithDma(bool enabled)
+{
     // Start only. sdcard_poll() owns initialization and reports readiness later.
     if (sdcard.initialized ||
         (sdcard.state > SDCARD_STATE_NOT_PRESENT && sdcard.state < SDCARD_STATE_READY)) {
@@ -706,6 +711,10 @@ bool sdcardSpi_init(void)
     }
     memset(&sdcard, 0, sizeof(sdcard));
     sdcardSpi_portInit();
+    if (!sdcardSpi_configureDma(enabled)) {
+        sdcard_failInitialization();
+        return false;
+    }
     // Prepare initialization. Restore SPI settings only after bus acquisition.
     FCLK_SLOW();
     sdcard.operationStartTime = sdcardSpi_millis();
@@ -783,6 +792,13 @@ static bool sdcardSpi_poll(void)
     }
     if (work->failed || (sdcard.state != SDCARD_STATE_READY &&
         sdcard_timedOut(timeout))) {
+        if (!work->failed && sdcard.initialized && sdcard.multiRead &&
+            sdcard.state == SDCARD_STATE_READING && !work->pending) {
+            // A missing data token leaves SPI usable and CMD18 active.
+            // Stop the stream asynchronously before reporting this block failed.
+            sdcard_completeOperation(false);
+            return false;
+        }
         sdcard_asyncFail();
         return false;
     }

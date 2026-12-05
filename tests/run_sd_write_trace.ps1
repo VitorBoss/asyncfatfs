@@ -26,7 +26,7 @@ $traceSource = if ($DataCrc) { 'tests/sd_spi_interrupt.cpp' } else { 'tests/sd_s
     & "$root/hal-port.exe" *> "$root/hal-port-result.log"
     if ($LASTEXITCODE) { throw 'HAL interrupt port test failed' }
 }
-& cmd /c "`"$vcvars`" >nul && cl /nologo /std:c11 /O2 /W3 /WX /c $flags /Ilib tests/arduino_spi_driver.c examples/sd_benchmark/benchmark_card.c lib/asyncfatfs.c lib/fat_standard.c tests/cmd25_metadata.c /Fo`"$root/`"" *> "$root/c-build.log"
+& cmd /c "`"$vcvars`" >nul && cl /nologo /std:c11 /O2 /W3 /WX /c $flags /Ilib tests/arduino_spi_driver.c examples/SPI/benchmark_card.c lib/asyncfatfs.c lib/fat_standard.c tests/cmd25_metadata.c /Fo`"$root/`"" *> "$root/c-build.log"
 if ($LASTEXITCODE) { throw 'Write trace C compilation failed' }
 & cmd /c "`"$vcvars`" >nul && cl /nologo /std:c++14 /EHsc /O2 /W3 /WX $flags /Itests/arduino_shim /Ilib $traceSource `"$root/arduino_spi_driver.obj`" `"$root/benchmark_card.obj`" `"$root/cmd25_metadata.obj`" `"$root/fat_standard.obj`" /Fo`"$root/trace.obj`" /Fe`"$root/trace.exe`" /link /INCREMENTAL:NO" *> "$root/trace-build.log"
 if ($LASTEXITCODE) { throw 'Write trace test compilation failed' }

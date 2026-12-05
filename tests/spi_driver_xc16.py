@@ -41,7 +41,7 @@ def main():
     if args.baseline_driver:
         report['baseline_driver'] = str(args.baseline_driver)
     for mode in ('normal', 'short'):
-        flags = ['-mcpu=24FJ256GA702', '-std=c99', '-Os', '-Ilib', '-Iexamples/sd_benchmark',
+        flags = ['-mcpu=24FJ256GA702', '-std=c99', '-Os', '-Ilib', '-Iexamples/SPI',
                  '-DAFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT=2', '-DAFATFS_READ_SESSION_QUERY=1']
         if mode == 'short':
             flags.append('-fshort-enums')
@@ -51,8 +51,8 @@ def main():
         if args.journal:
             flags.append('-DAFATFS_ENABLE_JOURNAL')
         assemblies = {}
-        for name, source in [('driver', Path('examples/sd_benchmark/diskio.c')),
-                             ('benchmark_card', Path('examples/sd_benchmark/benchmark_card.c')),
+        for name, source in [('driver', Path('examples/SPI/diskio.c')),
+                             ('benchmark_card', Path('examples/SPI/benchmark_card.c')),
                              ('previous-layout', baseline)]:
             assembly = output / f'{name}-{mode}.s'
             for kind, destination in [('-S', assembly), ('-c', assembly.with_suffix('.o'))]:

@@ -1,7 +1,7 @@
 # Benchmark Arduino / STM32
 
 AdaptaÃ§Ã£o do `loop()` de `_sdBenchmark/src/bench.ino` para AsyncFatFS.
-O projeto comeÃ§a em `sd_benchmark.ino`; o benchmark estÃ¡ em `benchmark.cpp`.
+O projeto comeÃ§a em `SPI.ino`; o benchmark estÃ¡ em `benchmark.cpp`.
 O driver Ã© C99 em `diskio.c`, com `sdcard_t`, `pendingOperation`, helpers
 `sdcard_*`, implementaÃ§Ãµes `sdcardSpi_*`, wrappers pÃºblicos e um Ãºnico
 `switch` de estados em `sdcardSpi_poll()`, seguindo o `diskio.cpp` fornecido.
@@ -13,9 +13,9 @@ os comandos do protocolo. O aviso original estÃ¡ em `LICENSE.sdcard`.
 Na raiz deste repositÃ³rio, usando PlatformIO:
 
 ```powershell
-pio run -d examples/sd_benchmark -e STM32F411CE
-pio run -d examples/sd_benchmark -e STM32F411CE -t upload
-pio device monitor -d examples/sd_benchmark -b 115200
+pio run -d examples/SPI -e STM32F411CE
+pio run -d examples/SPI -e STM32F411CE -t upload
+pio device monitor -d examples/SPI -b 115200
 ```
 
 O upload Ã© uma etapa manual: o exemplo nÃ£o foi gravado na placa. O teste comeÃ§a
@@ -296,7 +296,7 @@ Os campos de CID/profiler nÃ£o usados do cabeÃ§alho fornecido nÃ£o sÃ£o alocados
 Os timeouts atuais foram mantidos, assim como a confirmaÃ§Ã£o de escrita apÃ³s
 programaÃ§Ã£o e o cancelamento sem reinicializaÃ§Ã£o automÃ¡tica exigido por `sdcard.h`.
 
-`benchmark.cpp`/`sd_benchmark.ino` sÃ£o somente a interface Arduino do exemplo e
+`benchmark.cpp`/`SPI.ino` sÃ£o somente a interface Arduino do exemplo e
 continuam usando a API serial C++ do Arduino. NÃ£o fazem parte do driver XC16.
 `benchmark_card.c` Ã© uma ponte opcional em C para essa interface.
 
@@ -459,3 +459,42 @@ Os scripts `tests/stm32_spi_resources.ps1` e `tests/stm32_spi_resources.py` regi
 as seÃ§Ãµes e os caminhos analisados usando o compilador ARM e os metadados locais
 do ambiente STM32F446RE. A velocidade e o pico de pilha da aplicaÃ§Ã£o completa
 ainda precisam ser medidos na placa.
+
+## DMA opcional na inicialização (STM32F4 / SPI2)
+
+A API existente `sdcardSpi_init()` mantém o transporte por interrupções.
+Para selecionar DMA, chame `sdcardSpi_initWithDma(true)` no início; use
+`sdcardSpi_initWithDma(false)` para selecionar explicitamente interrupções.
+A escolha é feita antes do primeiro poll e não pode ser alterada com uma sessão
+ativa. O retorno indica aceitação da inicialização; continue chamando
+`sdcard_poll()` até o cartão ficar pronto, como no modo anterior.
+Ports sem suporte a DMA rejeitam a opção em vez de ignorá-la.
+
+No benchmark, `BENCH_SPI_DMA=1` seleciona essa API. Compile/grave com:
+
+```powershell
+pio run -d examples/SPI -e STM32F446RE_dma
+pio run -d examples/SPI -e STM32F446RE_dma -t upload
+```
+
+Todos os ambientes do exemplo usam DMA por padrão (`BENCH_SPI_DMA=1`), sem
+`AFATFS_DEBUG` ou `AFATFS_DEBUG_VERBOSE` nos flags. O ambiente padrão é
+`STM32F446RE_dma`, compatível com PC6/PC7 usados pelo port. O clock
+solicitado continua em 20 MHz, com o mesmo divisor efetivo do port. Para medir
+vazão, mantenha o tracing desabilitado; DMA não depende de debug. Qualquer tracing mantém os guardas de debug existentes.
+
+O port reserva DMA1 stream 3 (RX) e stream 4 (TX), canal 0, para SPI2;
+não use esses recursos em outro periférico enquanto o driver estiver ativo.
+O DMA é usado para payloads de 512 bytes. Comandos, tokens e CRC continuam no
+protocolo assíncrono existente. Os buffers de RX e TX ficam reservados até a
+conclusão; CMD18/CMD25 e a espera de busy/parada continuam sem ACK antecipado.
+RX usa uma fonte constante 0xFF e TX descarta RX em um byte, sem buffer de setor
+adicional e sem modificar o payload transmitido. Duas estruturas HAL DMA são
+adicionadas à RAM do port. Na compilação F446 medida, o suporte adicionou
+204 bytes de RAM (58.120 para 58.324 bytes no firmware com tracing). Buffers devem estar em memória acessível pelo DMA;
+CCM do STM32F4 é rejeitada. Outros STM32 precisam de mapeamento e validação de
+DMA próprios; esta implementação é específica do port F4/SPI2 já existente.
+
+Validação automatizada do port inclui conclusão atrasada, ordem de IRQ RX/TX,
+conteúdo e ordem dos bytes, fonte TX imutável, abortamento, erro, comando curto
+por interrupções e liberação dos handles. O ganho de vazão requer medição na placa.

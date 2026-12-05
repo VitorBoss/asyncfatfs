@@ -1,4 +1,11 @@
 /tests/build/
 /tests/__pycache__/
+/examples/SPI/.pio/
+/examples/SPI/__pycache__/
+
+/examples/SDIO/.pio/
+/examples/SDIO/__pycache__/
+
+# Local editor/build artifacts left at the former example location.
 /examples/sd_benchmark/.pio/
-/examples/sd_benchmark/__pycache__/
+/examples/sd_benchmark/.vscode/

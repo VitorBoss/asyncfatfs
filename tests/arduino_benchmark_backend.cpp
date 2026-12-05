@@ -26,7 +26,7 @@ void digitalWrite(uint32_t pin, unsigned value)
     }
 }
 
-#include "../examples/sd_benchmark/sdcard_impl.h"
+#include "../examples/SPI/sdcard_impl.h"
 #include "arduino_shim/sdcard_port.h"
 
 static unsigned callbacks;
@@ -85,6 +85,9 @@ static void fresh(bool versionTwo = true, bool highCapacity = true)
     waitForInitialization(true);
     assert(mockCard.mosi == PB15 && mockCard.miso == PB14 && mockCard.sck == PC7);
     assert(benchmarkSectorCount() == 1024);
+#ifdef BENCH_SPI_DMA
+    assert(mockDmaEnabled == (BENCH_SPI_DMA != 0));
+#endif
 }
 
 static unsigned commandCount(unsigned code)
@@ -158,6 +161,14 @@ static void testReadStreams(uint8_t *buffer)
         mockCard.stopReadError = fault == 2;
         mockCard.stopReadBusy = fault == 3;
         assert(sdcard_readBlock(2, buffer, completed, 123));
+        if (fault == 1) {
+            for (unsigned poll = 0; commandCount(12) == 0; poll++) {
+                assert(poll < 200000 && callbacks == 1);
+                sdcard_poll();
+            }
+            // Timeout queued CMD12; the failed block is still owned until stop.
+            assert(callbacks == 1 && mockCard.selected);
+        }
         pumpUntil(2);
         if (!SDCARD_USE_DATA_CRC && fault == 0) {
             assert(lastBuffer && !benchmarkBackendFailed() && benchmarkReadSectors() == 2);
@@ -320,7 +331,9 @@ int main()
     drain();
     assert(!mockCard.readSession && !mockCard.selected);
 
-    assert(sdcard_beginWriteBlocks(4, 2) == SDCARD_OPERATION_SUCCESS);
+    assert(sdcard_beginWriteBlocks(4, 2) == SDCARD_OPERATION_IN_PROGRESS);
+    assert(sdcard_writeBlock(4, buffer, completed, 123) == SDCARD_OPERATION_BUSY);
+    drain();
     assert(sdcard_writeBlock(4, buffer, completed, 123) == SDCARD_OPERATION_IN_PROGRESS);
     pumpUntil(3);
     assert(sdcard_beginWriteBlocks(5, 1) == SDCARD_OPERATION_SUCCESS);
@@ -332,14 +345,18 @@ int main()
     assert(mockCard.stopTokens == 1 && !mockCard.selected);
     assert(benchmarkWrittenSectors() == 3);
 
-    assert(sdcard_beginWriteBlocks(10, 3) == SDCARD_OPERATION_SUCCESS);
+    assert(sdcard_beginWriteBlocks(10, 3) == SDCARD_OPERATION_IN_PROGRESS);
+    assert(sdcard_writeBlock(10, buffer, completed, 123) == SDCARD_OPERATION_BUSY);
+    drain();
     assert(sdcard_writeBlock(10, buffer, completed, 123) == SDCARD_OPERATION_IN_PROGRESS);
     pumpUntil(5);
     assert(sdcard_writeBlock(12, buffer, completed, 123) == SDCARD_OPERATION_BUSY);
     drain();
     assert(sdcard_writeBlock(12, buffer, completed, 123) == SDCARD_OPERATION_IN_PROGRESS);
     pumpUntil(6);
-    assert(sdcard_beginWriteBlocks(15, 3) == SDCARD_OPERATION_SUCCESS);
+    assert(sdcard_beginWriteBlocks(15, 3) == SDCARD_OPERATION_IN_PROGRESS);
+    assert(sdcard_writeBlock(15, buffer, completed, 123) == SDCARD_OPERATION_BUSY);
+    drain();
     assert(!sdcard_readBlock(1, buffer, completed, 123));
     drain();
     assert(sdcard_readBlock(1, buffer, completed, 123));
@@ -350,7 +367,12 @@ int main()
     sdcard_reset();
     assert(callbacks == 7 && programmed == mockCard.programmed);
     assert(sdcard_writeBlock(20, buffer, completed, 123) == SDCARD_OPERATION_IN_PROGRESS);
-    sdcard_poll();
+    // Release clocks may occupy the first poll. Cancel after selection,
+    // when reset must drain the already-started write without a callback.
+    for (unsigned poll = 0; !mockCard.selected; poll++) {
+        assert(poll < 200000 && callbacks == 7);
+        sdcard_poll();
+    }
     sdcard_reset();
     assert(callbacks == 7 && programmed + 1 == mockCard.programmed && !mockCard.commit);
     assert(sdcard_readBlock(1, buffer, completed, 123));

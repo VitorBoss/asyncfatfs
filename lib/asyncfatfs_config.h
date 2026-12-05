@@ -40,6 +40,29 @@
 #define ASYNCFS_ENABLE_FATFS_API 0
 #endif
 
+// Optional asynchronous scatter/gather backend. Cache placement, read-ahead
+// and write batching remain owned by the filesystem. Legacy backends opt out.
+#ifndef AFATFS_USE_VECTOR_IO
+#define AFATFS_USE_VECTOR_IO 0
+#endif
+#ifndef AFATFS_IO_BATCH_SECTORS
+#define AFATFS_IO_BATCH_SECTORS 8
+#endif
+#if AFATFS_USE_VECTOR_IO && (AFATFS_IO_BATCH_SECTORS < 1 || AFATFS_IO_BATCH_SECTORS > 511)
+#error "AFATFS_IO_BATCH_SECTORS must be between 1 and 511."
+#endif
+#define AFATFS_CACHE_IO_WINDOW ((AFATFS_IO_BATCH_SECTORS < AFATFS_NUM_CACHE_SECTORS) ? \
+    AFATFS_IO_BATCH_SECTORS : AFATFS_NUM_CACHE_SECTORS)
+
+// Backend-required alignment of the existing cache/scratch buffers, in bytes.
+// Cortex-M7 DMA cache maintenance requires whole 32-byte cache lines.
+#ifndef AFATFS_CACHE_ALIGNMENT
+#define AFATFS_CACHE_ALIGNMENT 4
+#endif
+#if AFATFS_CACHE_ALIGNMENT < 4 || (AFATFS_CACHE_ALIGNMENT & (AFATFS_CACHE_ALIGNMENT - 1))
+#error "AFATFS_CACHE_ALIGNMENT must be a power of two of at least four bytes."
+#endif
+
 // Fixed implementation bounds, separate from the selected batch/window sizes.
 // Larger requested batches would change the validated cache/persistence profile.
 // A small-write collection must fit inside one 128-entry FAT32 sector.
