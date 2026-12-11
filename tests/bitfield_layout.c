@@ -205,6 +205,7 @@ DEFINE_FLAG_TEST(check_filesystem_flags, afatfs_t, FILESYSTEM_FLAGS)
     APPLY(active)                                                                                                      \
     APPLY(owned)                                                                                                       \
     APPLY(found)                                                                                                       \
+    APPLY(foundChecksumValid)                                                                                          \
     APPLY(validHeader)                                                                                                 \
     APPLY(headerPrepared)                                                                                              \
     APPLY(ioPending)                                                                                                   \

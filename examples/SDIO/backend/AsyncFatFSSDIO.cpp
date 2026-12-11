@@ -3,6 +3,14 @@
 #ifndef ASYNCFATFS_SDIO_TIMEOUT_MS
 #define ASYNCFATFS_SDIO_TIMEOUT_MS 1000U
 #endif
+// Keep CMD25 open across contiguous write batches; CMD12 is sent only before a
+// non-contiguous write, any read, sdcard_endWriteBlocks() (sync/close/shutdown
+// barriers) or teardown. Each batch still completes only after DATAEND, i.e.
+// after the card released busy for its last block. Set to 0 to restore one
+// CMD25/CMD12 pair per batch. Unsupported on MMC and on internal-DMA SDMMC.
+#ifndef ASYNCFATFS_SDIO_WRITE_STREAM
+#define ASYNCFATFS_SDIO_WRITE_STREAM 1
+#endif
 static_assert(ASYNCFATFS_SDIO_MAX_BLOCKS >= 1 && ASYNCFATFS_SDIO_MAX_BLOCKS <= 511,
     "DMA window must contain 1..511 sectors (external DMA NDTR limit)");
 
@@ -13,6 +21,7 @@ uint32_t reads;
 uint32_t writes;
 uint32_t multiReads;
 uint32_t multiWrites;
+uint32_t streamStarts;
 uint32_t started;
 uint32_t submitted;
 uint32_t sector;
@@ -32,6 +41,7 @@ bool pending;
 bool writing;
 bool mmcMedia;
 bool restart;
+bool streaming;
 
 #include "AsyncFatFSSDIOTrace.inc"
 
@@ -54,6 +64,38 @@ bool initialize()
     return initialized;
 }
 
+bool streamCapable()
+{
+#if ASYNCFATFS_SDIO_WRITE_STREAM && !SDIO_USE_IDMA
+    return !mmcMedia;
+#else
+    return false;
+#endif
+}
+
+// Close any open write stream before an operation that cannot continue it.
+// Returns SUCCESS when closed, BUSY while CMD12 programming is pending.
+sdcardOperationStatus_e closeStream()
+{
+    if (!device || !initialized) {
+        return SDCARD_OPERATION_SUCCESS;
+    }
+    if (!device->stopStream()) {
+        return SDCARD_OPERATION_BUSY;
+    }
+    if (device->getError() != 0) {
+#ifdef AFATFS_DEBUG
+        traceFailure(SDIO_TRACE_IO_ERROR, sector, 0, true);
+#endif
+        device->end();
+        initialized = false;
+        fault = true;
+        readRemaining = 0;
+        return SDCARD_OPERATION_FAILURE;
+    }
+    return SDCARD_OPERATION_SUCCESS;
+}
+
 bool validRange(uint32_t blockIndex, uint32_t blockCount)
 {
     return blockCount && blockIndex < capacity && blockCount <= capacity - blockIndex;
@@ -72,8 +114,19 @@ bool startSegment()
 #ifdef AFATFS_DEBUG
     traceArmHardware(started, writing, dmaCount * 512U);
 #endif
-    bool accepted = writing ? device->write(destinations[completedCount], sector + completedCount, dmaCount) :
-        device->read(destinations[completedCount], sector + completedCount, dmaCount);
+    bool accepted;
+    streaming = writing && streamCapable();
+    if (streaming) {
+        uint32_t next;
+        bool open = device->streamNext(next);
+        accepted = device->writeStream(destinations[completedCount], sector + completedCount, dmaCount);
+        if (accepted && !open) {
+            streamStarts++;
+        }
+    } else {
+        accepted = writing ? device->write(destinations[completedCount], sector + completedCount, dmaCount) :
+            device->read(destinations[completedCount], sector + completedCount, dmaCount);
+    }
 #ifdef AFATFS_DEBUG
     traceSubmission(sector + completedCount, dmaCount, writing, started, accepted);
     if (!accepted) {
@@ -111,6 +164,14 @@ sdcardOperationStatus_e submit(uint32_t blockIndex, uint8_t *const buffers[], ui
 #endif
         destinations[index] = buffers[index];
     }
+    uint32_t next;
+    bool contiguous = writeRequest && streamCapable() && device->streamNext(next) && next == blockIndex;
+    if (!contiguous) {
+        sdcardOperationStatus_e closed = closeStream();
+        if (closed != SDCARD_OPERATION_SUCCESS) {
+            return closed;
+        }
+    }
     if (writeRequest || blockIndex != readNext || blockCount > readRemaining) {
         readRemaining = 0;
     }
@@ -144,7 +205,9 @@ bool AsyncFatFSSDIO::begin(SDIOClass &card, bool mmc)
     writes = 0;
     multiReads = 0;
     multiWrites = 0;
+    streamStarts = 0;
     restart = false;
+    streaming = false;
     return initialize();
 }
 
@@ -172,6 +235,7 @@ uint32_t AsyncFatFSSDIO::readCount() { return reads; }
 uint32_t AsyncFatFSSDIO::writeCount() { return writes; }
 uint32_t AsyncFatFSSDIO::multiReadCount() { return multiReads; }
 uint32_t AsyncFatFSSDIO::multiWriteCount() { return multiWrites; }
+uint32_t AsyncFatFSSDIO::writeStreamCount() { return streamStarts; }
 
 extern "C" void sdcard_reset(void)
 {
@@ -179,8 +243,9 @@ extern "C" void sdcard_reset(void)
     traceClose(SDIO_TRACE_ABORTED);
 #endif
     // Reset performs no new I/O and never touches retired filesystem buffers.
-    if (pending && device) {
-        device->end();
+    uint32_t next;
+    if (device && (pending || device->streamNext(next))) {
+        device->end(); // Also aborts an idle open CMD25; the card is reinitialized.
         initialized = false;
         restart = !fault;
     }
@@ -205,7 +270,7 @@ extern "C" bool sdcard_poll(void)
     uint32_t pollBegan = micros();
     traceSample(pollBegan);
 #endif
-    bool busy = device->isBusy();
+    bool busy = streaming ? device->isStreamBusy() : device->isBusy();
 #ifdef AFATFS_DEBUG
     tracePoll(pollBegan);
 #endif
@@ -301,7 +366,10 @@ extern "C" sdcardOperationStatus_e sdcard_beginWriteBlocks(uint32_t blockIndex, 
 }
 extern "C" sdcardOperationStatus_e sdcard_endWriteBlocks(void)
 {
-    return pending ? SDCARD_OPERATION_BUSY : SDCARD_OPERATION_SUCCESS;
+    if (pending || restart) {
+        return SDCARD_OPERATION_BUSY;
+    }
+    return closeStream(); // Sync/close/shutdown barrier: CMD12 and wait for programming.
 }
 extern "C" sdcardOperationStatus_e sdcard_beginReadBlocks(uint32_t blockIndex, uint32_t blockCount)
 {

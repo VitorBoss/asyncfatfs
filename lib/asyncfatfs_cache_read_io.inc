@@ -2,12 +2,12 @@
 // filesystem-verified contiguous extent or overwrite a retained/dirty page.
 static bool afatfs_cacheIoReadSectors(int cacheIndex, uint32_t blockIndex)
 {
-    uint8_t *buffers[AFATFS_CACHE_IO_WINDOW];
+    uint8_t *buffers[AFATFS_CACHE_READ_WINDOW];
     uint32_t count = 1;
     buffers[0] = afatfs_cacheSectorGetMemory(cacheIndex);
 #ifdef AFATFS_MIN_MULTIPLE_BLOCK_READ_COUNT
     uint16_t limit = afatfs_readExtent(blockIndex, afatfs_readLimit(blockIndex));
-    while (count < limit && count < AFATFS_CACHE_IO_WINDOW &&
+    while (count < limit && count < AFATFS_CACHE_READ_WINDOW &&
         cacheIndex + count < AFATFS_NUM_CACHE_SECTORS) {
         int nextIndex = cacheIndex + (int)count;
         const afatfsCacheBlockDescriptor_t *next = &afatfs.cacheDescriptor[nextIndex];
@@ -44,7 +44,7 @@ static bool afatfs_cacheIoReadSectors(int cacheIndex, uint32_t blockIndex)
         afatfs_findTraceReplace(cacheIndex + offset, blockIndex + offset);
 #endif
         afatfs_cacheSectorInit(&afatfs.cacheDescriptor[cacheIndex + offset], blockIndex + offset, false);
-        afatfs.cacheDescriptor[cacheIndex + offset].state = AFATFS_CACHE_STATE_READING;
+        afatfs_cacheSetState(&afatfs.cacheDescriptor[cacheIndex + offset], AFATFS_CACHE_STATE_READING);
     }
     return true; // Caller marks the first page READING before any poll/callback.
 }

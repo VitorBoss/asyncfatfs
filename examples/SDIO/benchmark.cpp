@@ -27,6 +27,14 @@ extern "C" {
 #ifndef BENCH_SKIP_FIRST_LATENCY
 #define BENCH_SKIP_FIRST_LATENCY 1
 #endif
+// A/B helpers: BENCH_KEEP_FILE leaves BENCH.DAT on the card; BENCH_READ_ONLY skips the write phase and
+// reads the BENCH.DAT left by a previous run (so one build can read what another build wrote).
+#ifndef BENCH_KEEP_FILE
+#define BENCH_KEEP_FILE 0
+#endif
+#ifndef BENCH_READ_ONLY
+#define BENCH_READ_ONLY 0
+#endif
 #ifndef BENCH_TIMEOUT_MS
 #define BENCH_TIMEOUT_MS 30000UL
 #endif
@@ -307,6 +315,8 @@ static void runPass(bool writing)
     }
 #endif
     bool skipping = BENCH_SKIP_FIRST_LATENCY;
+    // Data verification is excluded from the speed so KB/s measures the library.
+    uint32_t verifyUs = 0;
     uint32_t started = millis();
     for (uint32_t request = 0; request < requestCount; request++) {
         if (!writing) {
@@ -360,11 +370,13 @@ static void runPass(bool writing)
             recordLatency(&latencies, elapsed);
         }
         if (!writing) {
+            uint32_t verifyStarted = micros();
             for (uint32_t index = 0; index < BENCH_BUFFER_SIZE; index++) {
                 if (transferBuffer[index] != patternByte(index)) {
                     haltBenchmark(F("data check failed"));
                 }
             }
+            verifyUs += static_cast<uint32_t>(micros() - verifyStarted);
         }
     }
     if (writing) {
@@ -381,7 +393,7 @@ static void runPass(bool writing)
         finalSyncUs = micros() - syncStarted;
 #endif
     }
-    uint32_t elapsed = static_cast<uint32_t>(millis() - started);
+    uint32_t elapsed = static_cast<uint32_t>(millis() - started) - verifyUs / 1000U;
     uint32_t size = 0;
     // A read at a cluster boundary can leave asynchronous cursor work pending.
     while (!afatfs_fGetSize(benchmarkFile, &size)) {
@@ -458,6 +470,31 @@ static void runPass(bool writing)
 #endif
 }
 
+// Where the file landed: read speed can depend on its position on the card.
+static void printFileLayout()
+{
+    const exFatFileEntry_t *exEntry;
+    const exFatStreamEntry_t *stream;
+    if (afatfs_fGetExFatFileInfo(benchmarkFile, &exEntry, &stream) && stream) {
+        Serial.print(F("File layout: exFAT, firstCluster="));
+        Serial.print(stream->firstCluster);
+        Serial.print(F(", dataLength="));
+        Serial.print(static_cast<uint32_t>(stream->dataSize));
+        Serial.print(F(", contiguous="));
+        Serial.println((stream->flags & 2) ? 1 : 0);
+        return;
+    }
+    fatDirectoryEntry_t *entry = nullptr;
+    uint32_t started = millis();
+    while (!afatfs_fGetFileInfo(benchmarkFile, &entry)) {
+        pollBenchmark(started);
+    }
+    Serial.print(F("File layout: FAT, firstCluster="));
+    Serial.print((static_cast<uint32_t>(entry->firstClusterHigh) << 16) | entry->firstClusterLow);
+    Serial.print(F(", size="));
+    Serial.println(entry->fileSize);
+}
+
 static void runBenchmark()
 {
     if (!benchmarkBeginCard()) {
@@ -502,6 +539,7 @@ static void runBenchmark()
 #endif
 #endif
 
+#if !BENCH_READ_ONLY
     operationComplete = false;
     completedFile = nullptr;
     started = millis();
@@ -528,13 +566,16 @@ static void runBenchmark()
         pollBenchmark(started);
     }
     benchmarkFile = nullptr;
+#endif
     operationComplete = false;
     completedFile = nullptr;
+    started = millis();
     while (!afatfs_fopen("BENCH.DAT", "r", fileCompleted, nullptr)) {
         pollBenchmark(started);
     }
     waitForFile(started);
     benchmarkFile = completedFile;
+    printFileLayout();
     Serial.println(F("\nread speed and latency\n"));
     Serial.println(F("speed,max,min,avg\nKB/Sec,usec,usec,usec"));
     for (unsigned pass = 0; pass < BENCH_READ_COUNT; pass++) {
@@ -549,6 +590,25 @@ static void runBenchmark()
         pollBenchmark(started);
     }
     benchmarkFile = nullptr;
+#if !BENCH_KEEP_FILE && !BENCH_READ_ONLY
+    // Remove BENCH.DAT. Unlink truncates first, so it needs a writable handle:
+    // reopen with "r+" (the "r" handle above is closed and cannot be unlinked).
+    operationComplete = false;
+    completedFile = nullptr;
+    while (!afatfs_fopen("BENCH.DAT", "r+", fileCompleted, nullptr)) {
+        pollBenchmark(started);
+    }
+    waitForFile(started);
+    benchmarkFile = completedFile;
+    operationComplete = false;
+    while (!afatfs_funlink(benchmarkFile, closeCompleted, nullptr)) {
+        pollBenchmark(started);
+    }
+    while (!operationComplete) {
+        pollBenchmark(started);
+    }
+    benchmarkFile = nullptr;
+#endif
     started = millis();
     while (!afatfs_destroy(false)) {
         pollBenchmark(started);
@@ -567,8 +627,7 @@ static void runBenchmark()
 void benchmarkSetup()
 {
     Serial.begin(115200);
-    uint32_t serialStarted = millis();
-    while (!Serial && millis() - serialStarted < 5000U) {
+    while (!Serial) {
         yield();
     }
     delay(1000);

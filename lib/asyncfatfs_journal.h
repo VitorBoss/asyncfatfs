@@ -69,7 +69,10 @@ typedef enum {
 } afatfsJournalPhase_e;
 // Runtime state only. Disk headers/records are serialized explicitly.
 typedef struct afatfsJournal_t {
+#ifdef AFATFS_ENABLE_JOURNAL
+    // Undo-log sector buffer. exFAT without the optional journal keeps only the state below (no logging I/O).
     AFATFS_ALIGNED uint8_t io[FAT_SUPPORTED_SECTOR_SIZE];
+#endif
     uint32_t serial;
     uint32_t firstCluster;
     uint32_t sectors;
@@ -109,11 +112,20 @@ typedef struct afatfsJournal_t {
         uint8_t foundEntries;
         uint8_t recoveryPhase; // afatfsJournalRecoveryPhase_e, stored as one byte on every ABI.
     } mount;
+#ifdef AFATFS_ENABLE_JOURNAL
+    // Metadata-page modifications covered by the open epoch (saturating); see AFATFS_JOURNAL_COMMIT_INTERVAL.
+    uint16_t touches;
+#if AFATFS_JOURNAL_RAM_RECORDS > 0
+    // Targets of the epoch's first records, so a re-captured page is found without reading its record back.
+    uint32_t recordTargets[AFATFS_JOURNAL_RAM_RECORDS];
+#endif
+#endif
     bool headerSlot : 1; // Only two header sectors: index 0 or 1, never serialized.
     bool ready : 1;
     bool active : 1;
     bool owned : 1;
     bool found : 1;
+    bool foundChecksumValid : 1; // exFAT: the found journal entry set passed its checksum at mount.
     bool validHeader : 1;
     bool headerPrepared : 1;
     bool ioPending : 1;
@@ -122,4 +134,5 @@ typedef struct afatfsJournal_t {
     bool startupDirty : 1;
     bool provision : 1;
     bool blockAllocation : 1;
+    bool commitWanted : 1; // A caller waits for a durable boundary: commit at the next quiescent point.
 } afatfsJournal_t;

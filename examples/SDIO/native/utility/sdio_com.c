@@ -13,8 +13,41 @@
  * published by the Free Software Foundation.
  */
 #include "sdio_com.h"
+
+#if defined(STM32_SDIO_ENABLED)
+
 #include "pinconfig.h"
 #include "stm32yyxx_ll_sdmmc.h"
+
+#ifndef __ASSEMBLER__
+#include "stm32f4xx_hal.h"
+
+#if defined(STM32F4xx) && defined(AFATFS_USE_SDIO)
+/* Flush each SDIO clock transition before the next POWER/CLKCR access.
+ * The legacy F4 HAL's consecutive bit-band writes can leave CLKEN clear
+ * after upload. These helpers preserve the other clock configuration bits. */
+static inline void sd_disable_clock(SD_TypeDef *controller)
+{
+    CLEAR_BIT(controller->CLKCR, SDIO_CLKCR_CLKEN);
+    __DSB();
+    (void)controller->CLKCR;
+}
+
+static inline void sd_enable_clock(SD_TypeDef *controller)
+{
+    (void)controller->POWER;
+    __DSB();
+    SET_BIT(controller->CLKCR, SDIO_CLKCR_CLKEN);
+    __DSB();
+    (void)controller->CLKCR;
+}
+
+#undef __SDIO_ENABLE
+#undef __SDIO_DISABLE
+#define __SDIO_ENABLE(controller) sd_enable_clock(controller)
+#define __SDIO_DISABLE(controller) sd_disable_clock(controller)
+#endif
+#endif
 
 #if defined(HAL_MMC_MODULE_ENABLED)
 #define SD_CALL(obj, name, ...) ((obj)->isMMC ? \
@@ -26,6 +59,10 @@
 /* Ownership is per controller, so SDMMC1 and SDMMC2 can coexist. */
 static sd_t *volatile sd_owner[2];
 static void sd_release(sd_t *obj);
+
+#if SDIO_USE_EXTERNAL_DMA
+static void sd_stream_clear(sd_t *obj);
+#endif
 
 /* Some packages omit whole signal maps (e.g. H562 LQFP64 has no D5).
  * Required D0/CMD/CK references still pull the variant object from archives.
@@ -281,7 +318,7 @@ bool sd_debug_snapshot(const sd_t *object, sd_debug_snapshot_t *snapshot)
 #endif
     snapshot->dmaRxCounter = SD_DEBUG_COUNTER_UNAVAILABLE;
     snapshot->dmaTxCounter = SD_DEBUG_COUNTER_UNAVAILABLE;
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
     snapshot->externalDma = true;
     if (object->dma_rx.Instance) {
         snapshot->dmaRxCounter = __HAL_DMA_GET_COUNTER(&object->dma_rx);
@@ -562,7 +599,7 @@ static void sd_irq_enable(IRQn_Type irq)
   HAL_NVIC_EnableIRQ(irq);
 }
 
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
 /**
  * @brief Connect RX/TX DMA handles to the active media HAL handle.
  */
@@ -672,13 +709,13 @@ static void sd_abort_transfer(sd_t *obj)
 {
   uint32_t error = sd_getError(obj);
   HAL_NVIC_DisableIRQ(obj->irq);
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
   if (obj->dma_rx.Instance) { HAL_NVIC_DisableIRQ(obj->dma_rx_irq); }
   if (obj->dma_tx.Instance) { HAL_NVIC_DisableIRQ(obj->dma_tx_irq); }
   sd_link_dma(obj);
 #endif
   SD_CALL(obj, Abort);
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
   if (obj->dma_rx.Instance && HAL_DMA_GetState(&obj->dma_rx) == HAL_DMA_STATE_BUSY) { HAL_DMA_Abort(&obj->dma_rx); }
   if (obj->dma_tx.Instance && HAL_DMA_GetState(&obj->dma_tx) == HAL_DMA_STATE_BUSY) { HAL_DMA_Abort(&obj->dma_tx); }
   if (obj->dma_rx.Instance) { HAL_NVIC_ClearPendingIRQ(obj->dma_rx_irq); }
@@ -689,6 +726,9 @@ static void sd_abort_transfer(sd_t *obj)
   }
 #endif
   *sd_error(obj) |= error;
+#if SDIO_USE_EXTERNAL_DMA
+  sd_stream_clear(obj); // HAL Abort sent CMD12 if the card was still receiving.
+#endif
   HAL_NVIC_ClearPendingIRQ(obj->irq);
   sd_cache_finish(obj);
 #if SDIO_LOG_CAPACITY > 0
@@ -699,7 +739,7 @@ static void sd_abort_transfer(sd_t *obj)
   if (obj->initialized) { HAL_NVIC_EnableIRQ(obj->irq); }
 }
 
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
 #if defined(SDIO)
 #define SD_LL(name) SDIO_##name
 #define SD_LL_RX SDIO_TRANSFER_DIR_TO_SDIO
@@ -896,6 +936,20 @@ static sd_status_e sd_init_media(sd_t *obj, uint32_t speed, SDIOMode mode, uint8
 #endif
   sd_owner[slot] = obj;
   SDIO_MspInit(obj, NULL);
+#if defined(STM32F4xx)
+  /* Programming resets the host but leaves the card powered, potentially
+   * in a multi-block transfer. Stop that transfer before HAL's CMD0/CMD8
+   * identification sequence; an idle card may reject CMD12 harmlessly. */
+  SD_InitTypeDef recovery = init;
+  recovery.ClockDiv = SDIO_INIT_CLK_DIV;
+  recovery.BusWide = SDIO_BUS_WIDE_1B;
+  (void)SDIO_Init(obj->sd, recovery);
+  (void)SDIO_PowerState_ON(obj->sd);
+  sd_enable_clock(obj->sd);
+  HAL_Delay(2);
+  (void)SDMMC_CmdStopTransfer(obj->sd);
+  obj->sd->ICR = SDIO_STATIC_FLAGS;
+#endif
   if (SD_CALL(obj, Init) != HAL_OK) { goto fail; }
   if (mode != SDIO_MODE_1B && SD_CALL(obj, ConfigWideBusOperation,
       mode == SDIO_MODE_8B ? SD_BUS_WIDE_8B : SD_BUS_WIDE_4B) != HAL_OK) { goto fail; }
@@ -938,11 +992,14 @@ static sd_status_e sd_init_media(sd_t *obj, uint32_t speed, SDIOMode mode, uint8
 #endif
 #endif
   if (obj->useDMA) {
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
     if (sd_dma_init(obj) != HAL_OK) { *sd_error(obj) |= HAL_SD_ERROR_DMA; goto fail; }
 #endif
     sd_irq_enable(obj->irq);
   }
+#if SDIO_USE_EXTERNAL_DMA
+  sd_stream_clear(obj);
+#endif
   obj->initialized = true;
   // Read back the controller configuration: some HALs adjust it while
   // negotiating the bus width or the medium's operating speed.
@@ -1011,8 +1068,12 @@ static void sd_release(sd_t *obj)
     obj->initialized = false;
     if (obj->useDMA) {
       HAL_NVIC_DisableIRQ(obj->irq);
+#if SDIO_USE_EXTERNAL_DMA
+      if (sd_hal_busy(obj) || sd_dma_busy(obj) || obj->stream_open || obj->stream_transfer) { sd_abort_transfer(obj); }
+#else
       if (sd_hal_busy(obj) || sd_dma_busy(obj)) { sd_abort_transfer(obj); }
-#if !SDIO_USE_IDMA
+#endif
+#if SDIO_USE_EXTERNAL_DMA
       if (obj->dma_rx.Instance) {
         HAL_NVIC_DisableIRQ(obj->dma_rx_irq);
         HAL_DMA_DeInit(&obj->dma_rx);
@@ -1033,7 +1094,7 @@ static void sd_release(sd_t *obj)
     SDIO_MspDeInit(obj, NULL);
     sd_owner[slot] = NULL;
   }
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
   obj->handle.hdmarx = obj->handle.hdmatx = NULL;
 #if defined(HAL_MMC_MODULE_ENABLED)
   obj->mmc.hdmarx = obj->mmc.hdmatx = NULL;
@@ -1107,7 +1168,7 @@ static bool sd_valid_transfer(sd_t *obj, const void *buffer, uint32_t address, u
   if (!obj || !obj->initialized || sd_hal_busy(obj) || sd_dma_busy(obj)) { return false; }
   sd_cache_finish(obj);
   if (!buffer || ((uintptr_t)buffer & 3U) || !blocks || blocks > 65535U ||
-      (!SDIO_USE_IDMA && obj->useDMA && blocks > 511U)) {
+      (SDIO_USE_EXTERNAL_DMA && obj->useDMA && blocks > 511U)) {
     *sd_error(obj) = HAL_SD_ERROR_PARAM; return false;
   }
 #if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
@@ -1120,7 +1181,7 @@ static bool sd_valid_transfer(sd_t *obj, const void *buffer, uint32_t address, u
     *sd_error(obj) = HAL_SD_ERROR_PARAM; return false;
   }
 #endif
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
   if (obj->useDMA) {
     if (HAL_DMA_GetState(&obj->dma_rx) != HAL_DMA_STATE_READY || HAL_DMA_GetState(&obj->dma_tx) != HAL_DMA_STATE_READY) { return false; }
     sd_link_dma(obj);
@@ -1189,6 +1250,198 @@ sd_status_e sd_write(sd_t *obj, const uint8_t *buffer, uint32_t address, uint32_
     return SD_ERROR;
   }
   return obj->useDMA ? SD_OK : sd_wait(obj, SD_TRANSFER_TIMEOUT);
+}
+
+#if SDIO_USE_EXTERNAL_DMA
+#if defined(SDIO)
+#define SD_STREAM_DMAEN SDIO_DCTRL_DMAEN
+#else
+#define SD_STREAM_DMAEN SDMMC_DCTRL_DMAEN
+#endif
+#define SD_STREAM_IT (SD_LL(IT_DCRCFAIL) | SD_LL(IT_DTIMEOUT) | SD_LL(IT_TXUNDERR) | SD_LL(IT_DATAEND))
+#define SD_STREAM_FLAGS (SD_LL(FLAG_DCRCFAIL) | SD_LL(FLAG_DTIMEOUT) | SD_LL(FLAG_TXUNDERR) | \
+  SD_LL(FLAG_DATAEND) | SD_LL(FLAG_DBCKEND))
+
+/**
+ * @brief Forget open-stream state after an abort, release or reinitialization.
+ */
+static void sd_stream_clear(sd_t *obj)
+{
+  obj->stream_transfer = false;
+  obj->stream_open = false;
+  obj->stream_stopping = false;
+  obj->stream_next = 0;
+}
+
+/** @brief DMA completion needs no action: DATAEND finishes the segment. */
+static void sd_stream_dma_complete(DMA_HandleTypeDef *dma)
+{
+  UNUSED(dma);
+}
+
+/** @brief Record a TX DMA failure; the segment never reports success. */
+static void sd_stream_dma_error(DMA_HandleTypeDef *dma)
+{
+  sd_t *obj = (sd_t *)dma->Parent; // The SD handle is the first member of sd_t.
+  *sd_error(obj) |= HAL_SD_ERROR_DMA;
+  obj->stream_transfer = false;
+}
+
+/**
+ * @brief Finish one stream segment from the SDIO/SDMMC interrupt, without CMD12.
+ */
+static void sd_stream_irq(sd_t *obj)
+{
+  uint32_t flags = obj->sd->STA;
+  uint32_t error = 0;
+  if (flags & SD_LL(FLAG_DCRCFAIL)) { error |= HAL_SD_ERROR_DATA_CRC_FAIL; }
+  if (flags & SD_LL(FLAG_DTIMEOUT)) { error |= HAL_SD_ERROR_DATA_TIMEOUT; }
+  if (flags & SD_LL(FLAG_TXUNDERR)) { error |= HAL_SD_ERROR_TX_UNDERRUN; }
+  if (!error && !(flags & SD_LL(FLAG_DATAEND))) { return; }
+  obj->sd->MASK &= ~SD_STREAM_IT;
+  obj->sd->ICR = SD_STREAM_FLAGS;
+  obj->sd->DCTRL &= ~SD_STREAM_DMAEN;
+  if (error) { *sd_error(obj) |= error; }
+  obj->stream_transfer = false;
+}
+#endif
+
+/**
+ * @brief Start or continue an open-ended SD multiple-block write.
+ * @param obj Initialized SD controller with external DMA.
+ * @param[in] buffer Source of at least blocks * 512 bytes.
+ * @param address First logical sector; equal to the stream's next sector when open.
+ * @param blocks Sector count, 1..511.
+ * @return SD_OK when the segment was accepted; SD_ERROR otherwise.
+ */
+sd_status_e sd_write_stream(sd_t *obj, const uint8_t *buffer, uint32_t address, uint32_t blocks)
+{
+#if SDIO_USE_IDMA
+  UNUSED(obj);
+  UNUSED(buffer);
+  UNUSED(address);
+  UNUSED(blocks);
+  return SD_ERROR;
+#else
+  if (!obj || !obj->initialized || !obj->useDMA || obj->isMMC || obj->stream_transfer || obj->stream_stopping ||
+      sd_dma_busy(obj) || sd_getError(obj) != HAL_SD_ERROR_NONE) {
+    return SD_ERROR;
+  }
+  if (!buffer || ((uintptr_t)buffer & 3U) || !blocks || blocks > 511U) { return SD_ERROR; }
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+  if ((uintptr_t)buffer & 31U) { return SD_ERROR; }
+#endif
+#if defined(STM32F4xx)
+  if ((uintptr_t)buffer >= 0x10000000U && (uintptr_t)buffer < 0x10010000U) { return SD_ERROR; } // CCM: no DMA.
+#endif
+  uint32_t count = sd_block_count(obj);
+  if (address >= count || blocks > count - address) { return SD_ERROR; }
+  bool continuing = obj->stream_open;
+  if (continuing && address != obj->stream_next) { return SD_ERROR; }
+  if (!continuing && (sd_hal_busy(obj) || !sd_card_ready(obj))) { return SD_ERROR; }
+  if (HAL_DMA_GetState(&obj->dma_tx) != HAL_DMA_STATE_READY) { return SD_ERROR; }
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+  if (SCB->CCR & SCB_CCR_DC_Msk) { SCB_CleanDCache_by_Addr((uint32_t *)buffer, (int32_t)(blocks * 512U)); }
+#endif
+  sd_link_dma(obj);
+  obj->dma_tx.XferCpltCallback = sd_stream_dma_complete;
+  obj->dma_tx.XferHalfCpltCallback = NULL;
+  obj->dma_tx.XferErrorCallback = sd_stream_dma_error;
+  obj->dma_tx.XferAbortCallback = NULL;
+  obj->sd->DCTRL = 0;
+  obj->sd->ICR = SD_LL(STATIC_FLAGS);
+  obj->stream_transfer = true;
+  obj->sd->MASK |= SD_STREAM_IT;
+  obj->sd->DCTRL |= SD_STREAM_DMAEN;
+  if (HAL_DMA_Start_IT(&obj->dma_tx, (uint32_t)buffer, (uint32_t)&obj->sd->FIFO, blocks * 128U) != HAL_OK) {
+    obj->sd->MASK &= ~SD_STREAM_IT;
+    obj->sd->DCTRL = 0;
+    obj->stream_transfer = false;
+    *sd_error(obj) |= HAL_SD_ERROR_DMA;
+    return SD_ERROR;
+  }
+  if (!continuing) {
+    uint32_t cardAddress = obj->handle.SdCard.CardType == CARD_SDHC_SDXC ? address : address * 512U;
+    uint32_t error = SDMMC_CmdWriteMultiBlock(obj->sd, cardAddress);
+    if (error != HAL_SD_ERROR_NONE) {
+      *sd_error(obj) |= error;
+      sd_log_record(obj, SD_LOG_WRITE, SD_LOG_FAILURE, address, blocks, SD_ERROR);
+      sd_abort_transfer(obj);
+      return SD_ERROR;
+    }
+    obj->stream_open = true;
+  }
+  // Writes enable the DPSM only after CMD25's response; continuations send no command.
+  SD_LL(DataInitTypeDef) data = {0};
+  data.DataTimeOut = SDMMC_DATATIMEOUT;
+  data.DataLength = blocks * 512U;
+  data.DataBlockSize = SD_LL(DATABLOCK_SIZE_512B);
+  data.TransferDir = SD_LL(TRANSFER_DIR_TO_CARD);
+  data.TransferMode = SD_LL(TRANSFER_MODE_BLOCK);
+  data.DPSM = SD_LL(DPSM_ENABLE);
+  SD_LL(ConfigData)(obj->sd, &data);
+  obj->stream_next = address + blocks;
+  return SD_OK;
+#endif
+}
+
+/**
+ * @brief Test whether the current stream segment still owns its buffer.
+ */
+bool sd_stream_busy(sd_t *obj)
+{
+#if SDIO_USE_IDMA
+  UNUSED(obj);
+  return false;
+#else
+  if (!obj || !obj->initialized) { return false; }
+  return obj->stream_transfer || sd_dma_busy(obj);
+#endif
+}
+
+/**
+ * @brief Report the next sector of an open write stream.
+ */
+bool sd_stream_next(const sd_t *obj, uint32_t *address)
+{
+#if SDIO_USE_IDMA
+  UNUSED(obj);
+  UNUSED(address);
+  return false;
+#else
+  if (!obj || !obj->initialized || !obj->stream_open) { return false; }
+  if (address) { *address = obj->stream_next; }
+  return true;
+#endif
+}
+
+/**
+ * @brief Close an open write stream with CMD12 and wait, by polling, for card readiness.
+ */
+bool sd_stream_stop(sd_t *obj)
+{
+#if SDIO_USE_IDMA
+  UNUSED(obj);
+  return true;
+#else
+  if (!obj || !obj->initialized) { return true; }
+  if (sd_stream_busy(obj)) { return false; }
+  if (obj->stream_open) {
+    obj->stream_open = false;
+    uint32_t error = SDMMC_CmdStopTransfer(obj->sd);
+    if (error != HAL_SD_ERROR_NONE) {
+      *sd_error(obj) |= error;
+      sd_log_record(obj, SD_LOG_WRITE, SD_LOG_FAILURE, obj->stream_next, 0, SD_ERROR);
+      return true;
+    }
+    obj->stream_stopping = true;
+  }
+  if (obj->stream_stopping) {
+    if (!sd_card_ready(obj) && sd_getError(obj) == HAL_SD_ERROR_NONE) { return false; }
+    obj->stream_stopping = false;
+  }
+  return true;
+#endif
 }
 
 /**
@@ -1265,7 +1518,15 @@ static void sd_irq(unsigned slot)
 #ifdef AFATFS_DEBUG
     sd_debug_emit(obj, SD_DEBUG_SD_IRQ_ENTER);
 #endif
+#if SDIO_USE_EXTERNAL_DMA
+    if (obj->stream_transfer) {
+      sd_stream_irq(obj); // The HAL handler would send CMD12 at DATAEND.
+    } else {
+      SD_CALL(obj, IRQHandler);
+    }
+#else
     SD_CALL(obj, IRQHandler);
+#endif
 #ifdef AFATFS_DEBUG
     sd_debug_emit(obj, SD_DEBUG_SD_IRQ_EXIT);
 #endif
@@ -1291,7 +1552,7 @@ void SDMMC1_IRQHandler(void) { sd_irq(0); }
 void SDMMC2_IRQHandler(void) { sd_irq(1); }
 #endif
 
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
 #ifdef AFATFS_DEBUG
 /**
  * @brief Dispatch external DMA completion with optional debug observations.
@@ -1358,3 +1619,5 @@ void DMA2_Stream5_IRQHandler(void)
 #endif
 #endif
 #endif
+
+#endif // STM32_SDIO_ENABLED

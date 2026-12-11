@@ -43,3 +43,18 @@ da biblioteca: o script gera a configuração em `.pio`.
 Os buffers permanecem pertencentes ao DMA até a conclusão assíncrona. O backend
 aceita lotes multissetoriais, sem cópia de payload, e preserva os tracing de
 DCOUNT, DMA, DAT0 e interrupções quando debug está habilitado.
+
+## STM32H562RGT6
+
+O ambiente `h562` usa a definição local `boards/genericSTM32H562RG.json`,
+para H562RGT6 (LQFP64, flash de 1 MiB), com a variante
+`STM32H5xx/H562R(G-I)T` do framework Arduino. Não requer instalar um ID de
+placa global no PlatformIO. `h562_mmc` herda essa mesma definição.
+
+```powershell
+pio run -d examples/SDIO -e h562
+```
+
+O ambiente requer um framework STM32duino que contenha essa variante.
+A definição identifica o microcontrolador; confira os pinos e a configuração
+de clock da sua placa física antes do upload.

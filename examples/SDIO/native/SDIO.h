@@ -233,6 +233,22 @@
       */
      bool write(const void *buf, uint32_t address, size_t blocks);
      /**
+      * @brief Start or continue an open-ended SD multiple-block write (DMA only).
+      * @return True when the segment was accepted. See sd_write_stream().
+      * @note Poll isStreamBusy() for segment completion and call stopStream()
+      * before any other card operation. Unsupported on MMC and internal DMA.
+      */
+     bool writeStream(const void *buf, uint32_t address, size_t blocks)
+     {
+       return sd_write_stream(&_sd, (const uint8_t *)buf, address, (uint32_t)blocks) == SD_OK;
+     }
+     /** @brief True while the current stream segment owns its buffer. */
+     bool isStreamBusy(void) { return sd_stream_busy(&_sd); }
+     /** @brief True with the next expected sector while a write stream is open. */
+     bool streamNext(uint32_t &address) const { return sd_stream_next(&_sd, &address); }
+     /** @brief Close the write stream (CMD12 + ready poll); true when closed or failed. */
+     bool stopStream(void) { return sd_stream_stop(&_sd); }
+     /**
       * @brief Erase an inclusive logical-sector range and wait for the card.
       * @param startAddress First 512-byte logical sector.
       * @param endAddress Last 512-byte logical sector.
@@ -253,7 +269,7 @@
       * @return False if detection is unconfigured, callback is null or EXTI is disabled.
       * @note The historical spelling is retained for source compatibility.
       */
-     bool isDetectionCallbakck(void (*callback)(void));
+     bool setDetectionCallback(void (*callback)(void));
      /**
       * @brief Return whether the configured detection input matches its active level.
       * @return False if no detection input is configured.

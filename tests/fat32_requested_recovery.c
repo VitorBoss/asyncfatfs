@@ -85,7 +85,7 @@ static void auditRecovered(void)
                     finished = true;
                     break;
                 }
-                if (entry->fileName[0] == FAT_DELETED_FILE_MARKER || (entry->attrib & FAT_FILE_ATTRIBUTE_VOLUME_ID)) {
+                if ((uint8_t)entry->fileName[0] == FAT_DELETED_FILE_MARKER || (entry->attrib & FAT_FILE_ATTRIBUTE_VOLUME_ID)) {
                     continue;
                 }
                 uint32_t cluster = (((uint32_t)entry->firstClusterHigh << 16) | entry->firstClusterLow) & 0x0FFFFFFF;
@@ -242,6 +242,44 @@ static void checkCleanMarkerInterlock(void)
 }
 
 /** @brief Replay every successful sector boundary and both half-sector tears of a two-writer batch. */
+/**
+ * @brief Recover a dirty batch volume whose directory holds a deleted entry written by another driver.
+ * @param image Interrupted media image that requires dirty-batch recovery.
+ * @param directorySector A nested directory sector with a free terminator slot.
+ * @param staleFatSector FAT sector of the stale cluster in each copy.
+ * @details Other drivers keep the first cluster and size of a deleted entry and free its chain. Recovery must skip
+ * the entry on signed- and unsigned-char targets alike; following it would read a free link and reject the volume.
+ */
+static void checkForeignDeletedEntry(const uint8_t *image, uint32_t directorySector, const uint32_t *staleFatSector)
+{
+    const uint32_t staleCluster = 4000;
+    memcpy(media, image, sizeof(media));
+    for (unsigned copy = 0; copy < 2; copy++) {
+        assert(!(get32(media + staleFatSector[copy] * SECTOR + (staleCluster % 128) * 4) & 0x0FFFFFFF));
+    }
+    fatDirectoryEntry_t *entries = (fatDirectoryEntry_t *)(media + directorySector * SECTOR);
+    unsigned slot = 0;
+    while (slot < SECTOR / 32 - 1 && entries[slot].fileName[0]) {
+        slot++;
+    }
+    assert(slot < SECTOR / 32 - 1 && !entries[slot].fileName[0] && !entries[slot + 1].fileName[0]);
+    memset(&entries[slot], 0, sizeof(entries[slot]));
+    memcpy(entries[slot].fileName, "\xE5TALE   BIN", FAT_FILENAME_LENGTH);
+    entries[slot].attrib = FAT_FILE_ATTRIBUTE_ARCHIVE;
+    entries[slot].firstClusterLow = (uint16_t)staleCluster;
+    entries[slot].fileSize = 1024;
+    uint8_t expected[32];
+    memcpy(expected, &entries[slot], sizeof(expected));
+    mountRecovered();
+    checkCommitted();
+    auditRecovered();
+    unmount();
+    assert(!memcmp(media + directorySector * SECTOR + slot * 32, expected, sizeof(expected)));
+    for (unsigned copy = 0; copy < 2; copy++) {
+        assert(!(get32(media + staleFatSector[copy] * SECTOR + (staleCluster % 128) * 4) & 0x0FFFFFFF));
+    }
+}
+
 int main(void)
 {
     exerciseFat(true, 1);
@@ -258,6 +296,7 @@ int main(void)
     assert(directory && afatfs_chdir(directory));
     file = openFile("INNER.BIN", "w");
     writeBytes(file, payload, SECTOR);
+    uint32_t nestedSector = file->directoryEntryPos.sectorNumberPhysical;
     closeFile(file);
     assert(afatfs_chdir(NULL));
     closeFile(directory);
@@ -279,6 +318,7 @@ int main(void)
     memcpy(baseline, media, sizeof(media));
     uint32_t primarySector = afatfs_fatSectorToPhysical(0, 5000 / 128);
     uint32_t mirrorSector = afatfs_fatSectorToPhysical(1, 5000 / 128);
+    const uint32_t staleFatSector[2] = {afatfs_fatSectorToPhysical(0, 4000 / 128), afatfs_fatSectorToPhysical(1, 4000 / 128)};
     uint32_t directorySector = files[0]->directoryEntryPos.sectorNumberPhysical;
     unsigned directoryOffset = files[0]->directoryEntryPos.entryIndex * 32;
     bool savedInterruption = false;
@@ -398,13 +438,14 @@ int main(void)
             unmount();
         }
     }
+    checkForeignDeletedEntry(interrupted, nestedSector, staleFatSector);
     memcpy(media, baseline, sizeof(media));
     mountRecovered();
     checkMixedWriters();
     checkCleanMarkerInterlock();
     free(interrupted);
     free(baseline);
-    printf("Requested batch recovery: %u write cuts, %u recovery cuts, 8 retry scenarios; immutable I/O, FAT mirrors, root/nested data and orphan cleanup passed.\n",
+    printf("Requested batch recovery: %u write cuts, %u recovery cuts, 8 retry scenarios, foreign deleted entry; immutable I/O, FAT mirrors, root/nested data and orphan cleanup passed.\n",
         cuts, recoveryCuts);
     return 0;
 }

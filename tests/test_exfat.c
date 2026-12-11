@@ -27,6 +27,9 @@ static struct {
 static unsigned ioDelay = 2;
 static unsigned reads;
 static unsigned writes;
+static uint32_t countFirst;
+static uint32_t countEnd;
+static unsigned countedWrites;
 static unsigned submittedWrites;
 static bool holdIO;
 static bool cardPresent = true;
@@ -461,6 +464,7 @@ bool sdcard_poll(void)
         if (!failed && io.write) {
             memcpy(media + io.block * SECTOR, io.writeSnapshot, SECTOR);
             writes++;
+            countedWrites += io.block >= countFirst && io.block < countEnd;
             if (captureWrites) {
                 assert(captureCount < TRACE_CAPACITY);
                 captureWrites[captureCount].sector = io.block;
@@ -630,6 +634,36 @@ static void unmount(void)
     assert(afatfs_destroy(false) && afatfs_canPowerOff()); // Idempotent clean shutdown.
     assert((media[PARTITION * SECTOR + 106] & 2) == 0);
     assert(afatfs_getFreeBufferSpace() == 0);
+}
+// A logger that checks the free buffer space before every small record. Between transfers most polls find no work;
+// with AFATFS_POLL_SKIP_IDLE and AFATFS_DEBUG every skipped pass is run anyway and must change nothing.
+static void exerciseSmallRecordLogger(void)
+{
+    static uint8_t check[16384];
+    uint8_t record[32];
+    afatfsFilePtr_t file = openFile("small.log", "w");
+    assert(file);
+    unsigned written = 0;
+    for (unsigned n = 0; written < sizeof(check); n++) {
+        assert(n < 2000000);
+        if (afatfs_getFreeBufferSpace() >= sizeof(record)) {
+            for (unsigned index = 0; index < sizeof(record); index++) {
+                record[index] = (uint8_t)((written + index) * 7u + 3u);
+            }
+            written += afatfs_fwrite(file, record, sizeof(record));
+        }
+        pump();
+    }
+    assert(written == sizeof(check));
+    closeFile(file);
+    file = openFile("small.log", "r");
+    assert(file);
+    readBytes(file, check, sizeof(check));
+    for (unsigned index = 0; index < sizeof(check); index++) {
+        assert(check[index] == (uint8_t)(index * 7u + 3u));
+    }
+    closeFile(file);
+    puts("small-record logger with free-space checks: passed");
 }
 static void exercise(bool fullTable)
 {
@@ -826,7 +860,9 @@ static void exerciseBitmapAndContiguousDelete(void)
     closeFile(file);
     unmount();
     assert(isOccupied(8194) && isOccupied(8195));
-    assert(get32(media + (PARTITION + FAT_OFFSET) * SECTOR + 8194 * 4) == 8195);
+    // A contiguous regular file may stay NoFatChain, leaving its FAT entries unused.
+    uint32_t upperLink = get32(media + (PARTITION + FAT_OFFSET) * SECTOR + 8194 * 4);
+    assert(upperLink == 8195 || upperLink == 0);
     mount();
     file = openFile("upper bitmap.txt", "r");
     assert(file);
@@ -1156,6 +1192,7 @@ static void exerciseFailedPrefetch(const char *source)
     puts("failed prefetch with pending writer: retries preserved cursor and shutdown data");
 }
 
+#if AFATFS_JOURNAL_RAM_RECORDS == 0
 static void exerciseRuntimeJournalCorruption(void)
 {
     format(false);
@@ -1211,6 +1248,7 @@ static void exerciseRuntimeJournalCorruption(void)
     unmount();
     puts("runtime journal CRC error: preserved state, blocked clean shutdown, healthy-media replay passed");
 }
+#endif
 
 static void exerciseJournalBackendFailures(void)
 {
@@ -1220,9 +1258,12 @@ static void exerciseJournalBackendFailures(void)
     } cases[] = {// Start with ownership release: all file handles have already closed here.
         {FAIL_WRITE_CALLBACK, TARGET_RELEASE}, {FAIL_WRITE_SUBMIT, TARGET_RELEASE}, {FAIL_WRITE_CALLBACK, TARGET_DATA},
         {FAIL_WRITE_SUBMIT, TARGET_DATA}, {FAIL_READ_CALLBACK, TARGET_BOOT}, {FAIL_READ_SUBMIT, TARGET_BOOT},
-        {FAIL_WRITE_CALLBACK, TARGET_BOOT}, {FAIL_WRITE_SUBMIT, TARGET_BOOT}, {FAIL_READ_CALLBACK, TARGET_JOURNAL_READ},
-        {FAIL_READ_SUBMIT, TARGET_JOURNAL_READ}, {FAIL_WRITE_CALLBACK, TARGET_UNDO},
-        {FAIL_WRITE_CALLBACK, TARGET_RECORD}, {FAIL_WRITE_CALLBACK, TARGET_PUBLISH},
+        {FAIL_WRITE_CALLBACK, TARGET_BOOT}, {FAIL_WRITE_SUBMIT, TARGET_BOOT},
+#if AFATFS_JOURNAL_RAM_RECORDS == 0
+        // Only builds without the RAM copy of record targets read records back at runtime.
+        {FAIL_READ_CALLBACK, TARGET_JOURNAL_READ}, {FAIL_READ_SUBMIT, TARGET_JOURNAL_READ},
+#endif
+        {FAIL_WRITE_CALLBACK, TARGET_UNDO}, {FAIL_WRITE_CALLBACK, TARGET_RECORD}, {FAIL_WRITE_CALLBACK, TARGET_PUBLISH},
         {FAIL_WRITE_CALLBACK, TARGET_COMMIT}, {FAIL_WRITE_SUBMIT, TARGET_COMMIT}, {FAIL_END_WRITE, TARGET_STOP}};
     for (unsigned n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
         format(false);
@@ -1240,8 +1281,283 @@ static void exerciseJournalBackendFailures(void)
     format(false);
     mount();
     exerciseFailedPrefetch("existing.bin");
-    exerciseRuntimeJournalCorruption();
+#if AFATFS_JOURNAL_RAM_RECORDS == 0
+    exerciseRuntimeJournalCorruption(); // Needs a runtime read of an undo record.
+#endif
 }
+
+#if defined(AFATFS_ENABLE_JOURNAL) && AFATFS_JOURNAL_COMMIT_INTERVAL > 1
+static uint8_t lazyPattern(unsigned offset)
+{
+    return (uint8_t)(offset * 13u + 5u);
+}
+
+// Appends small records without any durability query, so one long journal epoch stays open. Stops after
+// cutAfter durable writes (optionally tearing the transfer in flight) or, with 0xFFFFFFFFu, closes the file.
+static unsigned lazyLoggerRun(const uint8_t *image, size_t imageBytes, unsigned cutAfter, unsigned tear)
+{
+    enum {
+        prefixBytes = 1024,
+        logBytes = 24576
+    };
+    memcpy(media, image, imageBytes);
+    memset(&io, 0, sizeof(io));
+    cardPresent = true;
+    mount();
+    afatfsFilePtr_t file = openFile("lazy.log", "a");
+    assert(file);
+    unsigned start = writes;
+    unsigned written = 0;
+    uint8_t record[32];
+    for (unsigned n = 0; written < logBytes; n++) {
+        assert(n < 2000000);
+        if (writes - start >= cutAfter) {
+            if (io.pending && io.write && tear) {
+                memcpy(
+                    media + io.block * SECTOR + (tear == 1 ? 0 : 256), io.writeSnapshot + (tear == 1 ? 0 : 256), 256);
+            }
+            cardPresent = false;
+            afatfs_notifyMediaRemoved();
+            return writes - start;
+        }
+        if (afatfs_getFreeBufferSpace() >= sizeof(record)) {
+            for (unsigned index = 0; index < sizeof(record); index++) {
+                record[index] = lazyPattern(prefixBytes + written + index);
+            }
+            written += afatfs_fwrite(file, record, sizeof(record));
+        }
+        afatfs_poll();
+        assert(afatfs_getFilesystemState() != AFATFS_FILESYSTEM_STATE_FATAL);
+    }
+    closeFile(file);
+    unmount();
+    return writes - start;
+}
+
+static unsigned occupiedClusters(void)
+{
+    unsigned total = 0;
+    for (uint32_t index = 2; index < CLUSTERS + 2; index++) {
+        total += isOccupied(index);
+    }
+    return total;
+}
+
+static unsigned lazyBaseOccupied;
+
+// Checks the volume after a cut: the log is a consistent prefix, its clusters are exactly the ones allocated
+// since the prepared image (no leaked or lost bitmap bits) and the volume stays writable.
+static uint32_t lazyVerify(void)
+{
+    static uint8_t data[1024 + 24576];
+    cardPresent = true;
+    mount();
+    assert(!afatfs_isReadOnly());
+    afatfsFilePtr_t file = openFile("lazy.log", "r");
+    assert(file);
+    uint32_t size;
+    assert(afatfs_fGetSize(file, &size) && size >= 1024 && size <= sizeof(data));
+    const exFatFileEntry_t *entry;
+    const exFatStreamEntry_t *stream;
+    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
+    unsigned logClusters = (unsigned)((stream->dataSize + SECTOR - 1) / SECTOR);
+    assert(stream->dataSize >= size && occupiedClusters() == lazyBaseOccupied + logClusters - 2);
+    // Appends advance ValidDataLength only at sync/close (as before this change): bytes past it read as zero.
+    assert(stream->fileSize >= 1024 && stream->fileSize <= size);
+    readBytes(file, data, size);
+    for (unsigned index = 0; index < size; index++) {
+        assert(data[index] == (index < stream->fileSize ? lazyPattern(index) : 0));
+    }
+    closeFile(file);
+    file = openFile("after.bin", "w");
+    assert(file);
+    memset(data, 0x5C, 3000);
+    writeBytes(file, data, 3000);
+    closeFile(file);
+    unmount();
+    mount();
+    file = openFile("after.bin", "r");
+    assert(file);
+    uint32_t afterSize;
+    assert(afatfs_fGetSize(file, &afterSize) && afterSize == 3000);
+    readBytes(file, data, 3000);
+    for (unsigned index = 0; index < 3000; index++) {
+        assert(data[index] == 0x5C);
+    }
+    closeFile(file);
+    unmount();
+    return size;
+}
+
+static void exerciseLazyCommitPowerCut(void)
+{
+    enum {
+        imageBytes = (PARTITION + VOLUME_SECTORS) * SECTOR
+    };
+    static uint8_t image[imageBytes];
+    format(false);
+    mount();
+    afatfsFilePtr_t file = openFile("lazy.log", "w");
+    assert(file);
+    uint8_t prefix[1024];
+    for (unsigned index = 0; index < sizeof(prefix); index++) {
+        prefix[index] = lazyPattern(index);
+    }
+    writeBytes(file, prefix, sizeof(prefix));
+    closeFile(file);
+    unmount();
+    memcpy(image, media, imageBytes);
+    lazyBaseOccupied = occupiedClusters();
+    unsigned total = lazyLoggerRun(image, imageBytes, 0xFFFFFFFFu, 0);
+    assert(lazyVerify() == 1024 + 24576);
+    unsigned cuts = 0;
+    unsigned rolledBack = 0;
+    for (unsigned cut = 1; cut < total; cut += 1 + total / 61) {
+        for (unsigned tear = 0; tear < 3; tear++) {
+            lazyLoggerRun(image, imageBytes, cut, tear);
+            rolledBack += lazyVerify() == 1024;
+            cuts++;
+        }
+    }
+    printf("lazy journal commit: %u power cuts over %u writes, %u rolled back to the last commit, all consistent\n",
+        cuts, total, rolledBack);
+}
+#endif
+
+#if AFATFS_PREALLOC_CLUSTERS > 1
+static unsigned runOccupied(void)
+{
+    unsigned total = 0;
+    for (uint32_t index = 2; index < CLUSTERS + 2; index++) {
+        total += isOccupied(index);
+    }
+    return total;
+}
+
+static uint8_t runPattern(uint32_t index, uint8_t seed)
+{
+    return (uint8_t)(index * 5U + index / 509U + seed);
+}
+
+static void runWrite(afatfsFilePtr_t file, uint32_t offset, uint32_t count, uint8_t seed)
+{
+    uint8_t record[32];
+    for (uint32_t done = 0; done < count;) {
+        unsigned length = count - done < sizeof(record) ? count - done : sizeof(record);
+        for (unsigned index = 0; index < length; index++) {
+            record[index] = runPattern(offset + done + index, seed);
+        }
+        writeBytes(file, record, length);
+        done += length;
+    }
+}
+
+static void runSettle(afatfsFilePtr_t file)
+{
+    uint32_t position;
+    for (unsigned n = 0; !afatfs_ftell(file, &position); n++) {
+        assert(n < 200000);
+        pump();
+    }
+}
+
+static void runCheck(const char *name, uint32_t size, uint8_t seed)
+{
+    static uint8_t check[64 * 1024];
+    assert(size <= sizeof(check));
+    afatfsFilePtr_t file = openFile(name, "r");
+    assert(file);
+    const exFatFileEntry_t *entry;
+    const exFatStreamEntry_t *stream;
+    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
+    assert(stream->dataSize == size && stream->fileSize == size);
+    readBytes(file, check, size);
+    for (uint32_t index = 0; index < size; index++) {
+        assert(check[index] == runPattern(index, seed));
+    }
+    runSettle(file);
+    closeFile(file);
+}
+
+// exFAT runs: one bitmap write and one entry-set update per run of contiguous clusters; close returns the tail,
+// so after every clean close the bitmap holds exactly the clusters of the files' sizes.
+static void exerciseExfatRuns(void)
+{
+    format(false);
+    mount();
+    // Create the entries first, so directory growth is not counted as file clusters.
+    const char *const names[] = {"runs.log", "runa.bin", "runb.bin", "runc.bin"};
+    for (unsigned index = 0; index < sizeof(names) / sizeof(names[0]); index++) {
+        afatfsFilePtr_t empty = openFile(names[index], "w");
+        assert(empty);
+        closeFile(empty);
+    }
+    unsigned base = runOccupied();
+    unsigned start = writes;
+    afatfsFilePtr_t file = openFile("runs.log", "w");
+    assert(file);
+    const uint32_t logSize = 37 * SECTOR + 100;
+    runWrite(file, 0, logSize, 1);
+    runSettle(file);
+    closeFile(file);
+    unsigned logWrites = writes - start;
+    assert(runOccupied() == base + 38);
+    runCheck("runs.log", logSize, 1);
+
+    // Two interleaved writers: the second one's run ends the first one's contiguity, which then converts to a
+    // FAT chain at its next allocation, after consuming its whole run.
+    afatfsFilePtr_t first = openFile("runa.bin", "w");
+    afatfsFilePtr_t second = openFile("runb.bin", "w");
+    assert(first && second);
+    const uint32_t pairSize = 41 * SECTOR + 7;
+    for (uint32_t offset = 0; offset < pairSize; offset += 300) {
+        unsigned length = pairSize - offset < 300 ? pairSize - offset : 300;
+        runWrite(first, offset, length, 2);
+        runWrite(second, offset, length, 3);
+    }
+    runSettle(second);
+    closeFile(second);
+    runSettle(first);
+    closeFile(first);
+    assert(runOccupied() == base + 38 + 2 * 42);
+    runCheck("runa.bin", pairSize, 2);
+    runCheck("runb.bin", pairSize, 3);
+
+    // Truncate inside a held run, append past it, overwrite inside, reopen and append again.
+    file = openFile("runc.bin", "w");
+    assert(file);
+    runWrite(file, 0, 3 * SECTOR + 10, 4);
+    const uint32_t cut = 2 * SECTOR + 5;
+    assert(afatfs_fseek(file, (int32_t)cut, AFATFS_SEEK_SET, NULL, NULL) != AFATFS_OPERATION_FAILURE);
+    runSettle(file);
+    completed = false;
+    assert(afatfs_ftruncate(file, fileDone, &callbackContext));
+    waitDone();
+    runWrite(file, cut, 30 * SECTOR, 4);
+    assert(afatfs_fseek(file, 100, AFATFS_SEEK_SET, NULL, NULL) != AFATFS_OPERATION_FAILURE);
+    runSettle(file);
+    runWrite(file, 100, 300, 4);
+    runSettle(file);
+    closeFile(file);
+    uint32_t cSize = cut + 30 * SECTOR;
+    file = openFile("runc.bin", "a");
+    assert(file);
+    runWrite(file, cSize, 5 * SECTOR + 3, 4);
+    cSize += 5 * SECTOR + 3;
+    runSettle(file);
+    closeFile(file);
+    assert(runOccupied() == base + 38 + 2 * 42 + (cSize + SECTOR - 1) / SECTOR);
+    unmount();
+    mount();
+    runCheck("runc.bin", cSize, 4);
+    runCheck("runs.log", logSize, 1);
+    assert(runOccupied() == base + 38 + 2 * 42 + (cSize + SECTOR - 1) / SECTOR);
+    unmount();
+    printf("exFAT cluster runs: logger (%u writes for 38 clusters), two writers, truncate, overwrite and append: "
+           "passed\n",
+        logWrites);
+}
+#endif
 
 static void exerciseJournalPowerOff(void)
 {
@@ -1451,6 +1767,11 @@ static void exerciseExFatMediaRemoval(void)
     unsigned cases = 0;
     unsigned recoveredHandoffs = 0;
     for (unsigned point = REMOVE_INIT; point <= REMOVE_RECOVERY_WRITE; point++) {
+#if AFATFS_JOURNAL_RAM_RECORDS > 0
+        if (point == REMOVE_JOURNAL_READ) {
+            continue; // No runtime record read to interrupt: the epoch's record targets stay in RAM.
+        }
+#endif
         for (unsigned tear = 0; tear < 3; tear++) {
             for (unsigned otherCard = 0; otherCard < 2; otherCard++) {
                 memcpy(media, original, imageBytes);
@@ -1576,7 +1897,7 @@ static void exerciseExFatMediaRemoval(void)
             }
         }
     }
-    assert(cases == 84 && recoveredHandoffs == 4);
+    assert(cases == (AFATFS_JOURNAL_RAM_RECORDS > 0 ? 78 : 84) && recoveredHandoffs == 4);
     printf("exFAT media removal: %u same/replacement-card cases, %u formerly read-only handoffs recovered writable\n",
         cases, recoveredHandoffs);
 }
@@ -2501,6 +2822,378 @@ static void exerciseCloseDurability(void)
 #include "fat_lfn.inc"
 #endif
 
+#ifndef AFATFS_USE_FREEFILE
+// FAT32 with 4-sector clusters: the only FAT32 layout where AFATFS_PREALLOC_CLUSTERS links runs.
+// The volume is larger than the simulated media; the tests only touch its first clusters.
+enum {
+    PRE_SPC = 4,
+    PRE_CLUSTERS = 65530,
+    PRE_FAT_SECTORS = ((PRE_CLUSTERS + 2) * 4 + 511) / 512,
+    PRE_HEAP = PARTITION + 1 + PRE_FAT_SECTORS * 2,
+    PRE_CLUSTER_BYTES = PRE_SPC * SECTOR,
+    PRE_SCAN = 4000,
+    PRE_IMAGE_SECTORS = PRE_HEAP + PRE_SCAN * PRE_SPC
+};
+
+static uint8_t preImage[PRE_IMAGE_SECTORS * SECTOR];
+
+static uint32_t preFat(unsigned copy, uint32_t cluster)
+{
+    return get32(media + (PARTITION + 1 + copy * PRE_FAT_SECTORS) * SECTOR + cluster * 4) & 0x0FFFFFFFU;
+}
+
+static void preFormat(void)
+{
+    memset(media, 0, PRE_IMAGE_SECTORS * SECTOR);
+    memset(&io, 0, sizeof(io));
+    cardPresent = true;
+    mbrPartitionEntry_t *part = (mbrPartitionEntry_t *)(media + 446);
+    part->type = MBR_PARTITION_TYPE_FAT32;
+    part->lbaBegin = PARTITION;
+    part->numSectors = PRE_HEAP - PARTITION + PRE_CLUSTERS * PRE_SPC;
+    media[510] = 0x55;
+    media[511] = 0xAA;
+    uint8_t *boot = media + PARTITION * SECTOR;
+    fatVolumeID_t *volume = (fatVolumeID_t *)boot;
+    volume->jmpBoot[0] = 0xEB;
+    volume->jmpBoot[1] = 0x3C;
+    volume->jmpBoot[2] = 0x90;
+    volume->fat.bytesPerSector = SECTOR;
+    volume->fat.sectorsPerCluster = PRE_SPC;
+    volume->fat.reservedSectorCount = 1;
+    volume->fat.numFATs = 2;
+    volume->fat.totalSectors32 = part->numSectors;
+    volume->fat.fatDescriptor.fat32.FATSize32 = PRE_FAT_SECTORS;
+    volume->fat.fatDescriptor.fat32.rootCluster = 2;
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+    for (unsigned copy = 0; copy < 2; copy++) {
+        uint8_t *table = media + (PARTITION + 1 + copy * PRE_FAT_SECTORS) * SECTOR;
+        put32(table, 0x0FFFFFF8);
+        put32(table + 4, 0x0FFFFFFF);
+        put32(table + 8, 0x0FFFFFFF);
+    }
+}
+
+static const fatDirectoryEntry_t *preEntry(const char *shortName)
+{
+    const fatDirectoryEntry_t *entry = (const fatDirectoryEntry_t *)(media + PRE_HEAP * SECTOR);
+    for (unsigned index = 0; index < PRE_CLUSTER_BYTES / sizeof(*entry); index++) {
+        if (memcmp(entry[index].fileName, shortName, 11) == 0) {
+            return &entry[index];
+        }
+    }
+    return NULL;
+}
+
+static unsigned preChain(const fatDirectoryEntry_t *entry)
+{
+    uint32_t cluster = (uint32_t)entry->firstClusterHigh << 16 | entry->firstClusterLow;
+    unsigned count = 0;
+    while (cluster) {
+        assert(cluster >= 3 && cluster < PRE_SCAN && ++count < PRE_SCAN);
+        uint32_t next = preFat(0, cluster);
+        assert(next);
+        cluster = next >= 0x0FFFFFF8U ? 0 : next;
+    }
+    return count;
+}
+
+static const fatDirectoryEntry_t *preEntry(const char *shortName);
+
+// Clusters in use below PRE_SCAN, leaving out the contiguous freefile of AFATFS_USE_FREEFILE builds.
+static unsigned preOccupied(void)
+{
+    uint32_t skipFirst = 0;
+    uint32_t skipEnd = 0;
+    const fatDirectoryEntry_t *freeFile = preEntry("FREESPACE  ");
+    if (freeFile) {
+        skipFirst = (uint32_t)freeFile->firstClusterHigh << 16 | freeFile->firstClusterLow;
+        skipEnd = skipFirst + (freeFile->fileSize + PRE_CLUSTER_BYTES - 1) / PRE_CLUSTER_BYTES;
+    }
+    unsigned total = 0;
+    for (uint32_t cluster = 2; cluster < PRE_SCAN; cluster++) {
+        total += preFat(0, cluster) != 0 && (cluster < skipFirst || cluster >= skipEnd);
+    }
+    return total;
+}
+
+// Root cluster plus the chains of every short entry in it (the FAT journal file included, when enabled).
+static unsigned preRootClusters(void)
+{
+    const fatDirectoryEntry_t *entry = (const fatDirectoryEntry_t *)(media + PRE_HEAP * SECTOR);
+    unsigned total = 1;
+    for (unsigned index = 0; index < PRE_CLUSTER_BYTES / sizeof(*entry) && entry[index].fileName[0]; index++) {
+        if ((uint8_t)entry[index].fileName[0] != 0xE5 && (entry[index].attrib & 0x0F) != 0x0F &&
+            !(entry[index].attrib & 0x08) && memcmp(entry[index].fileName, "FREESPACE  ", 11) != 0) {
+            total += preChain(&entry[index]);
+        }
+    }
+    return total;
+}
+
+static unsigned preNeeded(uint32_t size)
+{
+    return (size + PRE_CLUSTER_BYTES - 1) / PRE_CLUSTER_BYTES;
+}
+
+static uint8_t prePattern(uint32_t index, uint8_t seed)
+{
+    return (uint8_t)(index * 7U + index / 251U + seed);
+}
+
+static void preFill(uint8_t *buffer, uint32_t offset, unsigned count, uint8_t seed)
+{
+    for (unsigned index = 0; index < count; index++) {
+        buffer[index] = prePattern(offset + index, seed);
+    }
+}
+
+// After clean closes: both FATs match, every listed file's chain is exactly its size and nothing else is allocated.
+static void preAudit(const char *const *names, unsigned nameCount)
+{
+    assert(memcmp(media + (PARTITION + 1) * SECTOR, media + (PARTITION + 1 + PRE_FAT_SECTORS) * SECTOR,
+               PRE_FAT_SECTORS * SECTOR) == 0);
+    for (unsigned index = 0; index < nameCount; index++) {
+        const fatDirectoryEntry_t *entry = preEntry(names[index]);
+        assert(entry);
+        assert(preChain(entry) == preNeeded(entry->fileSize));
+    }
+    assert(preOccupied() == preRootClusters());
+}
+
+// A read that ends on a sector boundary can leave the next-sector seek queued; close is accepted once it ends.
+static void preClose(afatfsFilePtr_t file)
+{
+    uint32_t position;
+    for (unsigned n = 0; !afatfs_ftell(file, &position); n++) {
+        assert(n < 200000);
+        pump();
+    }
+    closeFile(file);
+}
+
+static void preCheckFile(const char *name, uint32_t size, uint8_t seed)
+{
+    static uint8_t check[160 * 1024];
+    assert(size <= sizeof(check));
+    afatfsFilePtr_t file = openFile(name, "r");
+    assert(file);
+    uint32_t actual;
+    assert(afatfs_fGetSize(file, &actual) && actual == size);
+    readBytes(file, check, size);
+    for (uint32_t index = 0; index < size; index++) {
+        assert(check[index] == prePattern(index, seed));
+    }
+    preClose(file);
+}
+
+static void preWriteRecords(afatfsFilePtr_t file, uint32_t offset, uint32_t count, uint8_t seed)
+{
+    uint8_t record[32];
+    for (uint32_t done = 0; done < count;) {
+        unsigned length = count - done < sizeof(record) ? count - done : sizeof(record);
+        preFill(record, offset + done, length, seed);
+        writeBytes(file, record, length);
+        done += length;
+    }
+}
+
+static unsigned preLoggerCut(unsigned cutAfter, uint32_t *written)
+{
+    memcpy(media, preImage, sizeof(preImage));
+    memset(&io, 0, sizeof(io));
+    cardPresent = true;
+    mount();
+    unsigned start = writes;
+    afatfsFilePtr_t file = openFile("CUT.BIN", "w");
+    assert(file);
+    uint8_t record[32];
+    *written = 0;
+    for (unsigned n = 0; *written < 40 * PRE_CLUSTER_BYTES; n++) {
+        assert(n < 2000000);
+        if (writes - start >= cutAfter) {
+            cardPresent = false;
+            afatfs_notifyMediaRemoved();
+            return writes - start;
+        }
+        if (afatfs_getFreeBufferSpace() >= sizeof(record)) {
+            preFill(record, *written, sizeof(record), 9);
+            *written += afatfs_fwrite(file, record, sizeof(record));
+        }
+        afatfs_poll();
+        assert(afatfs_getFilesystemState() != AFATFS_FILESYSTEM_STATE_FATAL);
+    }
+    preClose(file);
+    unmount();
+    return writes - start;
+}
+
+static void exerciseFatPrealloc(void)
+{
+    static uint8_t buffer[8192];
+    preFormat();
+    mount();
+
+    // 1. Small-record logger: one FAT write per copy per run instead of per cluster.
+    unsigned fatStart = writes;
+    countFirst = PARTITION + 1;
+    countEnd = PRE_HEAP;
+    countedWrites = 0;
+    afatfsFilePtr_t file = openFile("LOG.BIN", "w");
+    assert(file);
+    const uint32_t logSize = 37 * PRE_CLUSTER_BYTES + 100;
+    preWriteRecords(file, 0, logSize, 1);
+    preClose(file);
+    unsigned fatWrites = countedWrites;
+    countEnd = 0;
+    printf("FAT32 4-sector clusters, 37-cluster logger: %u FAT writes, %u writes in all\n", fatWrites,
+        writes - fatStart);
+#if AFATFS_PREALLOC_CLUSTERS >= 16
+    // 3 runs plus the close trim, in both copies; the original path writes both copies for every cluster.
+    assert(fatWrites <= 16);
+#endif
+    unmount();
+    mount();
+    preCheckFile("LOG.BIN", logSize, 1);
+    const char *names1[] = {"LOG     BIN"};
+    unmount();
+    preAudit(names1, 1);
+
+    // 2. Two writers interleaved: runs never overlap and each close returns its own tail.
+    mount();
+    afatfsFilePtr_t first = openFile("A.BIN", "w");
+    afatfsFilePtr_t second = openFile("B.BIN", "w");
+    assert(first && second);
+    const uint32_t pairSize = 29 * PRE_CLUSTER_BYTES + 300;
+    for (uint32_t offset = 0; offset < pairSize; offset += 700) {
+        unsigned length = pairSize - offset < 700 ? pairSize - offset : 700;
+        preFill(buffer, offset, length, 2);
+        writeBytes(first, buffer, length);
+        preFill(buffer, offset, length, 3);
+        writeBytes(second, buffer, length);
+    }
+    closeFile(second);
+    closeFile(first);
+    unmount();
+    mount();
+    preCheckFile("A.BIN", pairSize, 2);
+    preCheckFile("B.BIN", pairSize, 3);
+    unmount();
+    const char *names3[] = {"LOG     BIN", "A       BIN", "B       BIN"};
+    preAudit(names3, 3);
+
+    // 3. Truncate inside the last published cluster while a run is held: the release follows the on-disk chain,
+    // run included, and the handle must not hand out the freed followers afterwards.
+    const uint32_t cut0 = 3 * PRE_CLUSTER_BYTES + 5;
+    mount();
+    file = openFile("C.BIN", "w");
+    assert(file);
+    preWriteRecords(file, 0, 3 * PRE_CLUSTER_BYTES + 10, 4);
+    assert(afatfs_fseek(file, (int32_t)cut0, AFATFS_SEEK_SET, NULL, NULL) != AFATFS_OPERATION_FAILURE);
+    uint32_t position;
+    for (unsigned n = 0; !afatfs_ftell(file, &position); n++) {
+        assert(n < 200000);
+        pump();
+    }
+    completed = false;
+    assert(afatfs_ftruncate(file, fileDone, &callbackContext));
+    waitDone();
+    // 4. Append again after the truncate, then overwrite inside and append past the old run.
+    preWriteRecords(file, cut0, 5 * PRE_CLUSTER_BYTES, 4);
+    assert(afatfs_fseek(file, 100, AFATFS_SEEK_SET, NULL, NULL) != AFATFS_OPERATION_FAILURE);
+    for (unsigned n = 0; !afatfs_ftell(file, &position); n++) {
+        assert(n < 200000);
+        pump();
+    }
+    preWriteRecords(file, 100, 200, 4);
+    uint32_t cSize = cut0 + 5 * PRE_CLUSTER_BYTES;
+    assert(afatfs_fseek(file, (int32_t)cSize, AFATFS_SEEK_SET, NULL, NULL) != AFATFS_OPERATION_FAILURE);
+    for (unsigned n = 0; !afatfs_ftell(file, &position); n++) {
+        assert(n < 200000);
+        pump();
+    }
+    preWriteRecords(file, cSize, 20 * PRE_CLUSTER_BYTES, 4);
+    cSize += 20 * PRE_CLUSTER_BYTES;
+    preClose(file);
+    // 5. Reopen for append: the closed file holds no run, a new one starts after its end.
+    file = openFile("C.BIN", "a");
+    assert(file);
+    preWriteRecords(file, cSize, 2 * PRE_CLUSTER_BYTES + 5, 4);
+    cSize += 2 * PRE_CLUSTER_BYTES + 5;
+    preClose(file);
+    unmount();
+    mount();
+    preCheckFile("C.BIN", cSize, 4);
+    unmount();
+    const char *names4[] = {"LOG     BIN", "A       BIN", "B       BIN", "C       BIN"};
+    preAudit(names4, 4);
+
+    // 6. Power cuts while logging: the published size never exceeds the chain, the chain exceeds it by less
+    // than one run, nothing outside the chain leaks, and an append after the cut reuses the linked clusters.
+    memcpy(preImage, media, sizeof(preImage));
+    unsigned baseOccupied = preOccupied();
+    uint32_t written;
+    unsigned total = preLoggerCut(1000000, &written);
+    unsigned cuts = 0;
+    unsigned longer = 0;
+    unsigned leaked = 0;
+    for (unsigned cut = 1; cut < total; cut += total / 60 + 1) {
+        preLoggerCut(cut, &written);
+        cardPresent = true;
+        mount();
+        const fatDirectoryEntry_t *entry = preEntry("CUT     BIN");
+        unsigned chain = entry ? preChain(entry) : 0;
+        uint32_t size = entry ? entry->fileSize : 0;
+        assert(chain >= preNeeded(size) && chain <= preNeeded(size) + AFATFS_PREALLOC_CLUSTERS);
+        // A cut after a new run's EOC is durable but before the old tail links to it loses that run
+        // (one cluster on the original path); chkdsk reclaims it.
+        unsigned lost = preOccupied() - baseOccupied - chain;
+        assert(preOccupied() >= baseOccupied + chain && lost <= AFATFS_PREALLOC_CLUSTERS);
+        leaked += lost != 0;
+        longer += chain > preNeeded(size);
+        if (!entry) {
+            unmount();
+            continue;
+        }
+        file = openFile("CUT.BIN", "r");
+        assert(file);
+        static uint8_t check[96 * 1024];
+        assert(size <= sizeof(check));
+        readBytes(file, check, size);
+        for (uint32_t index = 0; index < size; index++) {
+            assert(check[index] == prePattern(index, 9) || check[index] == 0);
+        }
+        preClose(file);
+        file = openFile("CUT.BIN", "a");
+        assert(file);
+        const uint32_t extra = 3 * PRE_CLUSTER_BYTES + 77;
+        preWriteRecords(file, size, extra, 9);
+        preClose(file);
+        unmount();
+        mount();
+        entry = preEntry("CUT     BIN");
+        assert(entry && entry->fileSize == size + extra);
+        chain = preChain(entry);
+        assert(chain >= preNeeded(size + extra) && chain <= preNeeded(size + extra) + AFATFS_PREALLOC_CLUSTERS);
+        assert(preOccupied() == baseOccupied + lost + chain);
+        file = openFile("CUT.BIN", "r");
+        assert(file);
+        readBytes(file, check, size + extra);
+        for (uint32_t index = size; index < size + extra; index++) {
+            assert(check[index] == prePattern(index, 9));
+        }
+        preClose(file);
+        unmount();
+        cuts++;
+    }
+    printf("FAT32 linked runs: logger, two writers, truncate, overwrite, append and %u power cuts (%u with a linked "
+           "tail, %u with lost clusters): passed\n",
+        cuts, longer, leaked);
+}
+
+#endif
+
 static void exerciseFat(bool fat32, unsigned sectorsPerCluster)
 {
     memset(media, 0, sizeof(media));
@@ -3121,7 +3814,25 @@ static void exerciseBenignRename(void)
     const exFatFileEntry_t *entry;
     const exFatStreamEntry_t *stream;
     assert(afatfs_fGetExFatFileInfo(file, &entry, &stream) && entry->numOfEntries == 11);
-    assert(!memcmp((const uint8_t *)entry + entry->numOfEntries * 32, benign, 32));
+    // Only the primary and stream entries are kept in the handle: follow the root chain to the published set.
+    {
+        const uint8_t *entries[64 * 16];
+        unsigned entryCount = 0;
+        for (uint32_t chain = 2; chain >= 2 && chain < CLUSTERS + 2 && entryCount < 64 * 16;
+             chain = get32(media + (PARTITION + FAT_OFFSET) * SECTOR + chain * 4)) {
+            for (unsigned k = 0; k < 16; k++) {
+                entries[entryCount++] = cluster(chain) + k * 32;
+            }
+        }
+        bool found = false;
+        for (unsigned k = 0; k + 11 < entryCount; k++) {
+            if (entries[k][0] == EXFAT_DIR_FILEDIR && entries[k][1] == 11) {
+                assert(!memcmp(entries[k + 11], benign, 32));
+                found = true;
+            }
+        }
+        assert(found);
+    }
     assert(stream->dataSize == 700 && stream->fileSize == 500 && (stream->flags & 2));
     uint8_t data[700];
     readBytes(file, data, sizeof(data));
@@ -3304,6 +4015,7 @@ int main(void)
     mount();
     exerciseNewApi(true);
     exerciseAccessProtection(true);
+    exerciseSmallRecordLogger();
     unmount();
     exercise(false);
     ioDelay = 5;
@@ -3316,6 +4028,12 @@ int main(void)
     exerciseInterruptedRecovery();
     exerciseJournalBackendFailures();
     exerciseJournalPowerOff();
+#if defined(AFATFS_ENABLE_JOURNAL) && AFATFS_JOURNAL_COMMIT_INTERVAL > 1
+    exerciseLazyCommitPowerCut();
+#endif
+#if AFATFS_PREALLOC_CLUSTERS > 1
+    exerciseExfatRuns();
+#endif
     exerciseExFatMediaRemoval();
     exerciseUntrustedHandoffs();
     rejectCorruption(108, 32, true); // Invalid shift, without undefined shifts in the parser.
@@ -3331,6 +4049,9 @@ int main(void)
     exerciseFat(false, 1);
     exerciseFat(false, 4);
     exerciseFat(true, 1);
+#ifndef AFATFS_USE_FREEFILE
+    exerciseFatPrealloc(); // The freefile would span the whole volume, past the simulated media.
+#endif
 #if ASYNCFS_ENABLE_FATFS_API
     exerciseFormatApi();
 #endif

@@ -1175,7 +1175,10 @@ Keep `AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT` enabled for grouped writes and
 `AFATFS_IO_BATCH_SECTORS` sets the maximum number of sectors submitted at once
 (default 8, range 1–511); temporary descriptor arrays are bounded by the smaller
 of this limit and `AFATFS_NUM_CACHE_SECTORS`. The backend must accept at least
-this configured limit. `AFATFS_CACHE_ALIGNMENT` controls alignment of existing
+this configured limit. `AFATFS_READ_BATCH_SECTORS` and `AFATFS_WRITE_BATCH_SECTORS`
+optionally lower the limit for one direction (default: `AFATFS_IO_BATCH_SECTORS`). Large
+reads amortize the per-command cost, while a write batch smaller than the cache lets the
+application refill the cache during a transfer. `AFATFS_CACHE_ALIGNMENT` controls alignment of existing
 cache and scratch storage (default 4 bytes); set it to 32 for Cortex-M7 DMA
 cache maintenance. Buffers must reside in backend-accessible memory.
 

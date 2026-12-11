@@ -19,4 +19,6 @@ uint32_t readCount();
 uint32_t writeCount();
 uint32_t multiReadCount();
 uint32_t multiWriteCount();
+// CMD25 commands opened; with write streaming, far fewer than multi-block batches.
+uint32_t writeStreamCount();
 }

@@ -14,7 +14,8 @@ of this contiguous region, stealing the first part of the freefile's space. Beca
 the FAT entries for the file need never be read. This saves on buffer space and reduces latency during file
 extend operations.
 
-exFAT is enabled in the development configuration. It uses the existing asynchronous sector cache and file
+exFAT is optional and disabled by default; define `ASYNCFS_ENABLE_EXFAT` to enable it (the SPI and SDIO
+examples do so in their build flags). It uses the existing asynchronous sector cache and file
 operation state machines, including allocation bitmap updates, entry-set checksums, fragmented metadata,
 and reading/extending existing `NoFatChain` files. New exFAT files use FAT chains. The public API remains
 ASCII and 32-bit: exFAT names may contain up to 255 ASCII characters; FAT16/FAT32 retain 8.3 names.

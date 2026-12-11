@@ -12,7 +12,7 @@ try {
     if ($LASTEXITCODE) { throw 'Compilation failed.' }
     & ./tests/build/test_exfat.exe
     if ($LASTEXITCODE) { throw 'Default FAT 8.3 tests failed.' }
-    foreach ($variant in @('fat_legacy', 'fat_only', 'fat_lfn', 'exfat_only', 'exfat_freefile', 'lfn_exfat')) {
+    foreach ($variant in @('fat_legacy', 'fat_only', 'fat_lfn', 'exfat_only', 'exfat_freefile', 'lfn_exfat', 'exfat_readback', 'exfat_lazycommit')) {
         $testFlags = if ($variant -in @('fat_only', 'fat_legacy')) { '/DTEST_FAT_ONLY' } elseif ($variant -eq 'fat_lfn') { '/DTEST_FAT_ONLY /DTEST_LFN' } elseif ($variant -eq 'lfn_exfat') { '/DTEST_LFN' } else { '' }
         & cmd /c "`"$vcvars`" >nul && cl /nologo /std:c11 /W3 /WX /D_CRT_SECURE_NO_WARNINGS /DAFATFS_EXTERNAL_CONFIG $testFlags /Ilib /Itests\config\$variant tests\test_exfat.c lib\asyncfatfs.c lib\fat_standard.c /Fotests\build\ /Fetests\build\test_$variant.exe /link /INCREMENTAL:NO"
         if ($LASTEXITCODE) { throw "Compilation failed for $variant." }

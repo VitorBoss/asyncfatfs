@@ -36,8 +36,8 @@ extern "C" bool benchmarkBeginCard(void)
     SDCard.setCMD(PD2);
 #endif
 #if defined(STM32F446xx) || defined(STM32H562xx)
-    // Pin PA8 on WeAct 64pin boards
-    SDCard.setDetectionInput(PA8, 1);
+    // WeAct 64pin boards have a detection pin on PA8, card present is HIGH
+    SDCard.setDetectionInput(PA8, HIGH);
 #endif
     if (!SDCard.setClock(BENCH_SD_CLOCK) || !AsyncFatFSSDIO::begin(SDCard, BENCH_MMC != 0)) {
         return false;
@@ -53,6 +53,8 @@ extern "C" void benchmarkEndCard(void)
     Serial.print(AsyncFatFSSDIO::multiReadCount());
     Serial.print('/');
     Serial.println(AsyncFatFSSDIO::multiWriteCount());
+    Serial.print(F("CMD25 write streams opened: "));
+    Serial.println(AsyncFatFSSDIO::writeStreamCount());
     AsyncFatFSSDIO::end();
 }
 extern "C" bool benchmarkBackendFailed(void) { return AsyncFatFSSDIO::failed(); }

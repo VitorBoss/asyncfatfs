@@ -17,27 +17,28 @@
 
 #include <stdbool.h>
 #include "stm32_def.h"
-#include "PeripheralPins.h"
-#ifdef AFATFS_DEBUG
-#include "sdio_debug.h"
+#if (defined(STM32F1xx) || defined(STM32F2xx) || defined(STM32F4xx) || defined(STM32F7xx) || defined(STM32H5xx)) && \
+  (defined(SDIO) || defined(SDMMC1) || defined(SDMMC2)) && defined(HAL_SD_MODULE_ENABLED)
+  /** @brief SDIO API is available for this target and HAL configuration. */
+  #define STM32_SDIO_ENABLED
 #endif
 
-#if !(defined(STM32F1xx) || defined(STM32F2xx) || defined(STM32F4xx) || defined(STM32F7xx) || defined(STM32H5xx)) || \
-    !(defined(SDIO) || defined(SDMMC1) || defined(SDMMC2))
-#error "SDIO requires an STM32F1/F2/F4/F7/H5 with SDIO or SDMMC"
-#endif
-#if !defined(HAL_SD_MODULE_ENABLED)
-#error "Enable HAL_SD_MODULE_ENABLED for the whole build"
-#endif
+#if defined(STM32_SDIO_ENABLED)
+#include "PeripheralPins.h"
 
 #if defined(STM32H5xx)
-#define SDIO_USE_IDMA 1
+  #define SDIO_USE_IDMA 1
 #else
-#define SDIO_USE_IDMA 0
-#if !defined(HAL_DMA_MODULE_ENABLED)
-#error "Enable HAL_DMA_MODULE_ENABLED for external DMA"
+  #define SDIO_USE_IDMA 0
 #endif
+
+/** @brief DMA is optional; disabled builds use blocking transfers. */
+#if defined(HAL_DMA_MODULE_ENABLED)
+  #define SDIO_DMA_ENABLED 1
+#else
+  #define SDIO_DMA_ENABLED 0
 #endif
+#define SDIO_USE_EXTERNAL_DMA (SDIO_DMA_ENABLED && !SDIO_USE_IDMA)
 
 #if defined(SDMMC1) || defined(SDMMC2)
 #define SD_BUS_WIDE_1B SDMMC_BUS_WIDE_1B
@@ -140,14 +141,14 @@ typedef struct sd_s {
 #if defined(HAL_MMC_MODULE_ENABLED)
   MMC_HandleTypeDef mmc;
 #endif
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
   DMA_HandleTypeDef dma_rx;
   DMA_HandleTypeDef dma_tx;
 #endif
   SD_TypeDef *sd;
   SD_TypeDef *requested_instance;
   IRQn_Type irq;
-#if !SDIO_USE_IDMA
+#if SDIO_USE_EXTERNAL_DMA
   IRQn_Type dma_rx_irq;
   IRQn_Type dma_tx_irq;
 #endif
@@ -175,6 +176,13 @@ typedef struct sd_s {
   uint32_t requested_clock;
   uint32_t actual_clock;
   bool high_speed;
+#if SDIO_USE_EXTERNAL_DMA
+  /* Open-ended CMD25 state; see sd_write_stream(). */
+  uint32_t stream_next;
+  volatile bool stream_transfer;
+  bool stream_open;
+  bool stream_stopping;
+#endif
 #if SDIO_LOG_CAPACITY > 0
   sd_log_entry_t log[SDIO_LOG_CAPACITY];
   uint32_t log_next;
@@ -300,6 +308,34 @@ bool sd_isDetected(sd_t *obj);
  * @note Inspect sd_getError() to distinguish completion from failure.
  */
 bool sd_isBusy(sd_t *obj);
+/**
+ * @brief Start or continue an open-ended SD multiple-block write (CMD25 without CMD12).
+ * @param obj Initialized SD controller with external DMA (not MMC, not IDMA).
+ * @param buffer Source of blocks * 512 bytes, aligned as for sd_write().
+ * @param address First logical sector; must equal sd_stream_next() while a stream is open.
+ * @param blocks Sector count, 1..511.
+ * @return SD_OK when the DMA segment was accepted; SD_ERROR otherwise (unsupported,
+ * busy, non-contiguous or a command error; inspect sd_getError()).
+ * @note The first call sends CMD25; later contiguous calls only re-arm DPSM and DMA.
+ * Each segment completes after DATAEND, i.e. after the card released busy for its
+ * last block. Close the stream with sd_stream_stop() before any other command.
+ */
+sd_status_e sd_write_stream(sd_t *obj, const uint8_t *buffer, uint32_t address, uint32_t blocks);
+/**
+ * @brief Test whether the current stream segment still owns its buffer.
+ * @return True while data or DMA is in flight; false on completion or error.
+ */
+bool sd_stream_busy(sd_t *obj);
+/**
+ * @brief Report the next sector of an open write stream.
+ * @return True and the sector when a stream is open.
+ */
+bool sd_stream_next(const sd_t *obj, uint32_t *address);
+/**
+ * @brief Close an open write stream: send CMD12, then poll until the card is ready.
+ * @return True when no stream remains (also on error; inspect sd_getError()); false while busy.
+ */
+bool sd_stream_stop(sd_t *obj);
 #ifdef AFATFS_DEBUG
 /**
  * @brief Copy debug hardware progress without starting a transfer.
@@ -335,4 +371,5 @@ void SDIO_MspDeInit(sd_t *obj, void *params);
 #ifdef __cplusplus
 }
 #endif
+#endif // STM32_SDIO_ENABLED
 #endif

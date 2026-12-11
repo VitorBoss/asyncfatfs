@@ -70,8 +70,11 @@ static void exerciseFatJournalFailures(uint32_t heap, unsigned sectorsPerCluster
         backendFailure_e kind;
         backendFailureTarget_e target;
     } cases[] = {
+#if AFATFS_JOURNAL_RAM_RECORDS == 0
+        // Only builds without the RAM copy of record targets read records back at runtime.
         {FAIL_READ_CALLBACK, TARGET_JOURNAL_READ},
         {FAIL_READ_SUBMIT, TARGET_JOURNAL_READ},
+#endif
         {FAIL_WRITE_CALLBACK, TARGET_UNDO},
         {FAIL_WRITE_SUBMIT, TARGET_UNDO},
         {FAIL_WRITE_CALLBACK, TARGET_RECORD},

@@ -117,7 +117,7 @@ bool SDIOClass::setDetectionInput(uint32_t ulPin, uint32_t ulLvl)
  * @return False if detection is unconfigured, callback is null or EXTI is disabled.
  * @note The historical spelling is retained for source compatibility.
  */
-bool SDIOClass::isDetectionCallbakck(void (*callback)(void))
+bool SDIOClass::setDetectionCallback(void (*callback)(void))
 {
 #if !defined(HAL_EXTI_MODULE_DISABLED)
   if (_sd.pin_detect != NC && callback != nullptr) {

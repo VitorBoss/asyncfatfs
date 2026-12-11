@@ -120,8 +120,8 @@ static bool afatfs_cacheIoDeferPayloadFlush(void)
 #ifdef ASYNCFS_ENABLE_EXFAT
     static uint32_t previousStamp;
     static unsigned previousCount;
-    unsigned limit = AFATFS_NUM_CACHE_SECTORS < AFATFS_CACHE_IO_WINDOW ?
-        AFATFS_NUM_CACHE_SECTORS : AFATFS_CACHE_IO_WINDOW;
+    unsigned limit = AFATFS_NUM_CACHE_SECTORS < AFATFS_CACHE_WRITE_WINDOW ?
+        AFATFS_NUM_CACHE_SECTORS : AFATFS_CACHE_WRITE_WINDOW;
     if (afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_EXFAT || limit < 2 || afatfs.cacheFlushInProgress) {
         previousCount = 0;
         return false;
@@ -160,8 +160,8 @@ static bool afatfs_cacheIoDeferPayloadFlush(void)
 static bool afatfs_cacheIoFlushSectors(int cacheIndex)
 {
 #ifdef AFATFS_MIN_MULTIPLE_BLOCK_WRITE_COUNT
-    uint8_t *buffers[AFATFS_CACHE_IO_WINDOW];
-    int indices[AFATFS_CACHE_IO_WINDOW];
+    uint8_t *buffers[AFATFS_CACHE_WRITE_WINDOW];
+    int indices[AFATFS_CACHE_WRITE_WINDOW];
     const afatfsCacheBlockDescriptor_t *first = &afatfs.cacheDescriptor[cacheIndex];
     if (first->consecutiveEraseBlockCount == AFATFS_CACHE_CONTROL_WRITE || first->locked ||
         first->state != AFATFS_CACHE_STATE_DIRTY) {
@@ -171,7 +171,7 @@ static bool afatfs_cacheIoFlushSectors(int cacheIndex)
     uint32_t previousTime = first->writeTimestamp;
     buffers[0] = afatfs_cacheSectorGetMemory(cacheIndex);
     indices[0] = cacheIndex;
-    while (count < AFATFS_CACHE_IO_WINDOW && count < AFATFS_NUM_CACHE_SECTORS &&
+    while (count < AFATFS_CACHE_WRITE_WINDOW && count < AFATFS_NUM_CACHE_SECTORS &&
         count <= UINT32_MAX - first->sectorIndex) {
         int nextIndex = -1;
         for (int index = 0; index < AFATFS_NUM_CACHE_SECTORS; index++) {
@@ -205,7 +205,7 @@ static bool afatfs_cacheIoFlushSectors(int cacheIndex)
 #ifdef AFATFS_DEBUG
             afatfs_findTraceWrite(indices[index], false);
 #endif
-            afatfs.cacheDescriptor[indices[index]].state = AFATFS_CACHE_STATE_WRITING;
+            afatfs_cacheSetState(&afatfs.cacheDescriptor[indices[index]], AFATFS_CACHE_STATE_WRITING);
             afatfs.cacheDirtyEntries--;
         }
         afatfs.cacheFlushInProgress = true;
