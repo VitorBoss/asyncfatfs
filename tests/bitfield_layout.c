@@ -68,7 +68,8 @@ LAYOUT_ASSERT(check_16bit_int, sizeof(int) == 2);
 #ifdef ASYNCFS_ENABLE_EXFAT
 LAYOUT_ASSERT(check_valid_length, MEMBER_ALIGNED(afatfsFile_t, validDataLength, uint32_t));
 LAYOUT_ASSERT(check_mount_state, MEMBER_ALIGNED(afatfs_t, initState.exfat, afatfsExfatMount_t));
-LAYOUT_ASSERT(check_mount_finder, MEMBER_ALIGNED(afatfsExfatMount_t, progress.directory.finder, afatfsFinder_t));
+LAYOUT_ASSERT(
+    check_mount_finder, MEMBER_ALIGNED(afatfsExfatMount_t, progress.directory.finder, afatfsDirEntryPointer_t));
 LAYOUT_ASSERT(check_mount_progress, MEMBER_ALIGNED(afatfsExfatMount_t, progress, uint32_t));
 LAYOUT_ASSERT(check_mount_workspace, sizeof(afatfsExfatMount_t) == 8 * sizeof(uint32_t));
 #endif
@@ -250,7 +251,7 @@ const uint16_t afatfs_operation_layout_sizes[] = {
     sizeof(afatfsCreateFile_t),
     sizeof(afatfsAppendFreeCluster_t),
     sizeof(afatfsExtendSubdirectory_t),
-    sizeof(afatfsFinder_t),
+    sizeof(afatfsDirEntryPointer_t),
 };
 
 // Native ABI layout, not the 16-byte CID wire encoding or its bit-field order.

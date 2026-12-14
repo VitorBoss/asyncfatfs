@@ -56,7 +56,70 @@ typedef struct afatfsDirEntryPointer_t {
     int16_t entryIndex;
 } afatfsDirEntryPointer_t;
 
-typedef afatfsDirEntryPointer_t afatfsFinder_t;
+// Incremental VFAT parser; filename assembly uses the caller's buffer.
+typedef struct afatfsLongNameState_t {
+    uint8_t remaining;
+    uint8_t checksum;
+    uint8_t count;
+    uint8_t length;
+    bool matched : 1;
+    bool ascii : 1;
+} afatfsLongNameState_t;
+
+// Kind of directory entry reported by afatfs_findNext, identical for FAT and exFAT.
+typedef enum {
+    AFATFS_DIR_ENTRY_FILE,         // File or directory
+    AFATFS_DIR_ENTRY_EMPTY,        // Deleted or unused entry
+    AFATFS_DIR_ENTRY_TERMINATOR,   // End-of-directory marker: stop and call afatfs_findLast
+    AFATFS_DIR_ENTRY_VOLUME_LABEL, // Volume label
+    AFATFS_DIR_ENTRY_OTHER         // exFAT metadata entry: allocation bitmap, up-case table, GUID, vendor
+} afatfsDirEntryKind_e;
+
+// Readable-name capacity of afatfsDirEntry_t: a full long name with LFN or exFAT, otherwise "NAME.EXT".
+#if defined(ASYNCFS_ENABLE_EXFAT) || defined(ASYNCFS_ENABLE_LFN)
+#define AFATFS_DIR_ENTRY_NAME_SIZE FAT_LONG_FILENAME_LENGTH
+#else
+#define AFATFS_DIR_ENTRY_NAME_SIZE (FAT_FILENAME_LENGTH + 2) // Eight + dot + three + terminator.
+#endif
+
+// Filesystem-neutral view of a directory entry, shared by afatfs_findNext and afatfs_fGetFileInfo: one file or
+// directory with its whole name (FAT long-name slots and exFAT secondary entries included), or one empty,
+// terminator, label or metadata entry.
+// Dates use the packed FAT encoding (date << 16 | time), which exFAT timestamps share.
+typedef struct afatfsDirEntry_t {
+    uint32_t firstCluster;
+    uint32_t fileSize;  // Bytes of file data; 0 for directories on both filesystems.
+    uint32_t validSize; // Bytes written: exFAT ValidDataLength, equal to fileSize on FAT.
+    uint32_t created;
+    uint32_t modified;
+    uint16_t accessedDate;
+    uint8_t attrib; // FAT_FILE_ATTRIBUTE_* flags.
+    uint8_t kind;   // afatfsDirEntryKind_e.
+    // Known contiguous: exFAT NoFatChain allocation; always false on FAT, which records no such flag.
+    bool contiguous : 1;
+    // FAT: the on-disk 8.3 name or alias. exFAT: the same 8.3 form when the name fits it, otherwise blank.
+    char fileName[FAT_FILENAME_LENGTH];
+    // Readable name: the long name (FAT with LFN, exFAT), else "name.ext" as readdir shows it; the label for a
+    // volume label; otherwise empty. Characters outside ASCII read as '?'.
+    char name[AFATFS_DIR_ENTRY_NAME_SIZE];
+} afatfsDirEntry_t;
+
+// Caller-owned directory listing state. The private fields hold a partly read FAT long name or exFAT
+// entry set across cache misses.
+typedef struct afatfsFinder_t {
+    afatfsDirEntryPointer_t position;
+    afatfsDirEntry_t entry;
+    uint16_t checksum;
+    uint16_t expectedChecksum;
+    uint32_t dataSize; // Allocation of the last exFAT entry set, which a directory walk follows.
+    uint16_t nameHash;
+    uint8_t remaining;
+    uint8_t entryIndex;
+    uint8_t nameLength;
+#ifdef ASYNCFS_ENABLE_LFN
+    afatfsLongNameState_t longName;
+#endif
+} afatfsFinder_t;
 
 typedef enum {
     AFATFS_SEEK_SET,
@@ -251,15 +314,15 @@ void afatfs_findTraceBegin(void);
 void afatfs_findTraceCapture(bool enabled);
 const afatfsFindTrace_t *afatfs_findTraceGet(void);
 #endif
-bool afatfs_fGetFileInfo(afatfsFilePtr_t file, fatDirectoryEntry_t **entry);
-bool afatfs_fGetExFatFileInfo(afatfsFilePtr_t file, const exFatFileEntry_t **entry, const exFatStreamEntry_t **stream);
+// Fill caller-owned entry for an open file or directory on FAT and exFAT. IN_PROGRESS: poll and call again with
+// the same entry (a long name is assembled across cache misses).
+afatfsOperationStatus_e afatfs_fGetFileInfo(afatfsFilePtr_t file, afatfsDirEntry_t *entry);
 
 bool afatfs_mkdir(const char *fileName, afatfsFileCallback_t complete, void *user);
 bool afatfs_chdir(afatfsFilePtr_t dirHandle);
 
 void afatfs_findFirst(afatfsFilePtr_t directory, afatfsFinder_t *finder);
-afatfsOperationStatus_e afatfs_findNext(
-    afatfsFilePtr_t directory, afatfsFinder_t *finder, fatDirectoryEntry_t **dirEntry);
+afatfsOperationStatus_e afatfs_findNext(afatfsFilePtr_t directory, afatfsFinder_t *finder, afatfsDirEntry_t **dirEntry);
 void afatfs_findLast(afatfsFilePtr_t directory);
 
 bool afatfs_flush();
@@ -311,15 +374,30 @@ typedef struct afatfsDirectoryCursor_t {
     uint8_t ended;
 } afatfsDirectoryCursor_t;
 
-// Incremental VFAT parser; filename assembly uses the caller's buffer.
-typedef struct afatfsLongNameState_t {
-    uint8_t remaining;
-    uint8_t checksum;
-    uint8_t count;
-    uint8_t length;
-    bool matched : 1;
-    bool ascii : 1;
-} afatfsLongNameState_t;
+// Directory levels afatfs_chdirParent can search below the root on exFAT, which has no ".." entries.
+#ifndef AFATFS_CHDIR_PARENT_DEPTH
+#define AFATFS_CHDIR_PARENT_DEPTH 8
+#endif
+
+// Caller-owned state of afatfs_chdirParent. Zero it before the first call; it is reset on completion.
+typedef struct afatfsChdirParent_t {
+    afatfsFinder_t finder; // Decodes entries; entry.name ends up holding the parent's name.
+    afatfsDirectoryCursor_t cursor;
+    afatfsDirectoryCursor_t setStart;
+    afatfsDirectoryCursor_t frames[AFATFS_CHDIR_PARENT_DEPTH];
+    afatfsFilePtr_t opened;
+    uint32_t target;
+    uint8_t phase;
+    uint8_t depth;
+    bool skip : 1;
+    bool truncated : 1;
+    bool openDone : 1;
+} afatfsChdirParent_t;
+
+// Make the parent of the working directory the working directory, on FAT and exFAT; at the root it stays.
+// Call again with the same state while it returns IN_PROGRESS, polling in between.
+afatfsOperationStatus_e afatfs_chdirParent(afatfsChdirParent_t *state);
+
 
 #if ASYNCFS_ENABLE_FATFS_API
 

@@ -607,6 +607,16 @@ static void readBytes(afatfsFilePtr_t file, uint8_t *buffer, unsigned count)
     }
 }
 
+static void fileInfoWait(afatfsFilePtr_t file, afatfsDirEntry_t *entry)
+{
+    afatfsOperationStatus_e status;
+    for (unsigned n = 0; (status = afatfs_fGetFileInfo(file, entry)) == AFATFS_OPERATION_IN_PROGRESS; n++) {
+        assert(n < 200000);
+        afatfs_poll();
+    }
+    assert(status == AFATFS_OPERATION_SUCCESS && entry->kind == AFATFS_DIR_ENTRY_FILE);
+}
+
 // Some allocation paths can commit data before writeBytes returns. Failure
 // fixtures explicitly dirty a byte so they always have a real transfer to hold.
 static void dirtyLastByte(afatfsFilePtr_t file, uint32_t offset, uint8_t value)
@@ -671,10 +681,9 @@ static void exercise(bool fullTable)
     mount();
     afatfsFilePtr_t file = openFile("EXISTING.BIN", "r");
     assert(file);
-    const exFatFileEntry_t *info;
-    const exFatStreamEntry_t *streamInfo;
-    assert(afatfs_fGetExFatFileInfo(file, &info, &streamInfo));
-    assert(info->type == EXFAT_DIR_FILEDIR && streamInfo->dataSize == 700 && streamInfo->firstCluster == 1100);
+    afatfsDirEntry_t stream;
+    fileInfoWait(file, &stream);
+    assert(stream.fileSize == 700 && stream.firstCluster == 1100);
     uint8_t data[2000];
     readBytes(file, data, 700);
     for (unsigned n = 0; n < 700; n++) {
@@ -1199,11 +1208,10 @@ static void exerciseRuntimeJournalCorruption(void)
     mount();
     afatfsFilePtr_t file = openFile("AFATFS.JNL", "r");
     assert(file);
-    const exFatFileEntry_t *entry;
-    const exFatStreamEntry_t *stream;
-    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
-    backendFailure.journalSector = PARTITION + HEAP_OFFSET + stream->firstCluster - 2;
-    backendFailure.journalSectors = (uint32_t)stream->dataSize / SECTOR;
+    afatfsDirEntry_t stream;
+    fileInfoWait(file, &stream);
+    backendFailure.journalSector = PARTITION + HEAP_OFFSET + stream.firstCluster - 2;
+    backendFailure.journalSectors = (uint32_t)stream.fileSize / SECTOR;
     closeFile(file);
     char name[256];
     memset(name, 'c', 251);
@@ -1270,11 +1278,10 @@ static void exerciseJournalBackendFailures(void)
         mount();
         afatfsFilePtr_t file = openFile("AFATFS.JNL", "r");
         assert(file);
-        const exFatFileEntry_t *entry;
-        const exFatStreamEntry_t *stream;
-        assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
-        uint32_t sector = PARTITION + HEAP_OFFSET + stream->firstCluster - 2;
-        uint32_t sectors = (uint32_t)stream->dataSize / SECTOR;
+        afatfsDirEntry_t stream;
+        fileInfoWait(file, &stream);
+        uint32_t sector = PARTITION + HEAP_OFFSET + stream.firstCluster - 2;
+        uint32_t sectors = (uint32_t)stream.fileSize / SECTOR;
         closeFile(file);
         exerciseBackendFailure(cases[n].kind, cases[n].target, sector, sectors);
     }
@@ -1357,16 +1364,15 @@ static uint32_t lazyVerify(void)
     assert(file);
     uint32_t size;
     assert(afatfs_fGetSize(file, &size) && size >= 1024 && size <= sizeof(data));
-    const exFatFileEntry_t *entry;
-    const exFatStreamEntry_t *stream;
-    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
-    unsigned logClusters = (unsigned)((stream->dataSize + SECTOR - 1) / SECTOR);
-    assert(stream->dataSize >= size && occupiedClusters() == lazyBaseOccupied + logClusters - 2);
+    afatfsDirEntry_t stream;
+    fileInfoWait(file, &stream);
+    unsigned logClusters = (unsigned)((stream.fileSize + SECTOR - 1) / SECTOR);
+    assert(stream.fileSize >= size && occupiedClusters() == lazyBaseOccupied + logClusters - 2);
     // Appends advance ValidDataLength only at sync/close (as before this change): bytes past it read as zero.
-    assert(stream->fileSize >= 1024 && stream->fileSize <= size);
+    assert(stream.validSize >= 1024 && stream.validSize <= size);
     readBytes(file, data, size);
     for (unsigned index = 0; index < size; index++) {
-        assert(data[index] == (index < stream->fileSize ? lazyPattern(index) : 0));
+        assert(data[index] == (index < stream.validSize ? lazyPattern(index) : 0));
     }
     closeFile(file);
     file = openFile("after.bin", "w");
@@ -1467,10 +1473,9 @@ static void runCheck(const char *name, uint32_t size, uint8_t seed)
     assert(size <= sizeof(check));
     afatfsFilePtr_t file = openFile(name, "r");
     assert(file);
-    const exFatFileEntry_t *entry;
-    const exFatStreamEntry_t *stream;
-    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
-    assert(stream->dataSize == size && stream->fileSize == size);
+    afatfsDirEntry_t stream;
+    fileInfoWait(file, &stream);
+    assert(stream.fileSize == size && stream.validSize == size);
     readBytes(file, check, size);
     for (uint32_t index = 0; index < size; index++) {
         assert(check[index] == runPattern(index, seed));
@@ -1569,11 +1574,10 @@ static void exerciseJournalPowerOff(void)
         mount();
         afatfsFilePtr_t file = openFile("AFATFS.JNL", "r");
         assert(file);
-        const exFatFileEntry_t *entry;
-        const exFatStreamEntry_t *stream;
-        assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
-        uint32_t sector = PARTITION + HEAP_OFFSET + stream->firstCluster - 2;
-        uint32_t sectors = (uint32_t)stream->dataSize / SECTOR;
+        afatfsDirEntry_t stream;
+        fileInfoWait(file, &stream);
+        uint32_t sector = PARTITION + HEAP_OFFSET + stream.firstCluster - 2;
+        uint32_t sectors = (uint32_t)stream.fileSize / SECTOR;
         closeFile(file);
         exerciseConcurrentPowerOff("existing.bin", sector, sectors);
     }
@@ -1750,12 +1754,11 @@ static void exerciseExFatMediaRemoval(void)
         closeFile(file);
         file = openFile("AFATFS.JNL", "r");
         assert(file);
-        const exFatFileEntry_t *entry;
-        const exFatStreamEntry_t *stream;
-        assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
+        afatfsDirEntry_t stream;
+        fileInfoWait(file, &stream);
         if (!card) {
-            journalSector = PARTITION + HEAP_OFFSET + stream->firstCluster - 2;
-            journalSectors = (uint32_t)stream->dataSize / SECTOR;
+            journalSector = PARTITION + HEAP_OFFSET + stream.firstCluster - 2;
+            journalSectors = (uint32_t)stream.fileSize / SECTOR;
         }
         closeFile(file);
         unmount();
@@ -1929,10 +1932,9 @@ static void exerciseUntrustedHandoffs(void)
     closeFile(file);
     file = openFile("AFATFS.JNL", "r");
     assert(file);
-    const exFatFileEntry_t *entry;
-    const exFatStreamEntry_t *stream;
-    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
-    uint32_t journalSector = PARTITION + HEAP_OFFSET + stream->firstCluster - 2;
+    afatfsDirEntry_t stream;
+    fileInfoWait(file, &stream);
+    uint32_t journalSector = PARTITION + HEAP_OFFSET + stream.firstCluster - 2;
     closeFile(file);
     unmount();
     memcpy(baseline, media, imageBytes);
@@ -2122,10 +2124,9 @@ static void exerciseSync(void)
     assert(afatfs_fsync(file, fileDone, &callbackContext));
     waitDone();
     assert(opened == file);
-    const exFatFileEntry_t *entry;
-    const exFatStreamEntry_t *stream;
-    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
-    assert(stream->dataSize == sizeof(data) && stream->fileSize == sizeof(data));
+    afatfsDirEntry_t stream;
+    fileInfoWait(file, &stream);
+    assert(stream.fileSize == sizeof(data) && stream.validSize == sizeof(data));
     closeFile(file);
     file = openFile("abort.bin", "w");
     assert(file);
@@ -2141,8 +2142,8 @@ static void exerciseSync(void)
     mount();
     file = openFile("abort.bin", "r");
     assert(file);
-    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
-    assert(stream->dataSize == 0 && stream->firstCluster == 0);
+    fileInfoWait(file, &stream);
+    assert(stream.fileSize == 0 && stream.firstCluster == 0);
     closeFile(file);
     file = openFile("synced.bin", "r");
     assert(file);
@@ -2168,10 +2169,9 @@ static void exerciseInterruptedRecovery(void)
     mount();
     afatfsFilePtr_t file = openFile("AFATFS.JNL", "r");
     assert(file);
-    const exFatFileEntry_t *entry;
-    const exFatStreamEntry_t *stream;
-    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream));
-    unsigned journalSector = PARTITION + HEAP_OFFSET + stream->firstCluster - 2;
+    afatfsDirEntry_t stream;
+    fileInfoWait(file, &stream);
+    unsigned journalSector = PARTITION + HEAP_OFFSET + stream.firstCluster - 2;
     closeFile(file);
     unmount();
     memcpy(baseline, media, imageBytes);
@@ -2626,6 +2626,884 @@ static void exerciseNewApi(bool exfat)
     printf(
         "extended API (%s): truncate, metadata, rename, directories, labels, free space, expand and streams passed\n",
         exfat ? "exFAT" : "FAT");
+}
+
+// afatfs_mkdir must behave the same on FAT and exFAT: return values, callbacks, handles, errors and listings.
+static afatfsFilePtr_t mkdirWait(const char *name)
+{
+    completed = false;
+    opened = NULL;
+    assert(afatfs_mkdir(name, fileDone, &callbackContext));
+    waitDone();
+    return opened;
+}
+static void fstatWait(afatfsFilePtr_t file, afatfsFileInfo_t *info)
+{
+    afatfsOperationStatus_e status = afatfs_fstat(file, info);
+    for (unsigned n = 0; status == AFATFS_OPERATION_IN_PROGRESS; n++) {
+        assert(n < 200000);
+        pump();
+        status = afatfs_fstat(file, info);
+    }
+    assert(status == AFATFS_OPERATION_SUCCESS);
+}
+static void chdirTo(const char *name)
+{
+    afatfsFilePtr_t directory = mkdirWait(name);
+    assert(directory && afatfs_chdir(directory));
+    closeFile(directory);
+}
+static unsigned listDirectory(const char *name, unsigned *directories)
+{
+    afatfsRequest_t request;
+    afatfsDirectory_t directory;
+    afatfsFileInfo_t info;
+    API_TEST(afatfs_opendir(&request, name, &directory, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    unsigned count = 0;
+    *directories = 0;
+    for (;;) {
+        afatfsOperationStatus_e status = afatfs_readdir(&directory, &info);
+        for (unsigned n = 0; status == AFATFS_OPERATION_IN_PROGRESS; n++) {
+            assert(n < 200000);
+            afatfs_poll();
+            status = afatfs_readdir(&directory, &info);
+        }
+        assert(status == AFATFS_OPERATION_SUCCESS);
+        if (!info.name[0]) {
+            break;
+        }
+        // No "." or ".." entries, no stale data from the uninitialized cluster.
+        assert(strcmp(info.name, ".") && strcmp(info.name, ".."));
+        count++;
+        if (info.attributes & FAT_FILE_ATTRIBUTE_DIRECTORY) {
+            assert(info.size == 0);
+            (*directories)++;
+        }
+    }
+    assert(afatfs_closedir(&directory) == AFATFS_OPERATION_SUCCESS);
+    return count;
+}
+static uint32_t freeClusters(void)
+{
+    afatfsRequest_t request;
+    afatfsVolumeInfo_t volume;
+    API_TEST(afatfs_getfree(&request, &volume, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    return volume.freeClusters;
+}
+
+#ifndef TEST_FAT_ONLY
+// Independent reader for the exFAT image, used to check what mkdir published.
+typedef struct exfatLayout_t {
+    uint32_t start;
+    uint32_t fatOffset;
+    uint32_t heapOffset;
+    uint32_t sectorsPerCluster;
+    uint32_t rootCluster;
+} exfatLayout_t;
+static exfatLayout_t exfatLayout(uint32_t start)
+{
+    const fatVolumeID_t *volume = (const fatVolumeID_t *)(media + start * SECTOR);
+    exfatLayout_t layout;
+    layout.start = start;
+    layout.fatOffset = volume->exFat.fatOffset;
+    layout.heapOffset = volume->exFat.clusterHeapOffset;
+    layout.sectorsPerCluster = 1U << volume->exFat.sectorsPerClusterShift;
+    layout.rootCluster = volume->exFat.rootDirectoryCluster;
+    return layout;
+}
+static uint8_t *exfatClusterData(const exfatLayout_t *layout, uint32_t number)
+{
+    return media + (layout->start + layout->heapOffset + (number - 2) * layout->sectorsPerCluster) * SECTOR;
+}
+static uint32_t exfatFatEntry(const exfatLayout_t *layout, uint32_t number)
+{
+    return get32(media + (layout->start + layout->fatOffset) * SECTOR + number * 4);
+}
+static uint8_t exfatRoot[65536];
+static uint32_t exfatReadRoot(const exfatLayout_t *layout)
+{
+    uint32_t bytes = 0;
+    uint32_t current = layout->rootCluster;
+    const uint32_t clusterBytes = layout->sectorsPerCluster * SECTOR;
+    while (current >= 2 && current < 0xFFFFFFF7U) {
+        assert(bytes + clusterBytes <= sizeof(exfatRoot));
+        memcpy(exfatRoot + bytes, exfatClusterData(layout, current), clusterBytes);
+        bytes += clusterBytes;
+        current = exfatFatEntry(layout, current);
+    }
+    return bytes;
+}
+static bool exfatAllocated(const exfatLayout_t *layout, uint32_t rootBytes, uint32_t number)
+{
+    for (uint32_t offset = 0; offset < rootBytes; offset += 32) {
+        if (exfatRoot[offset] != EXFAT_DIR_BITMAP) {
+            continue;
+        }
+        const uint32_t clusterBytes = layout->sectorsPerCluster * SECTOR;
+        uint32_t bit = number - 2;
+        uint32_t current = get32(exfatRoot + offset + 20);
+        for (uint32_t skip = bit / 8 / clusterBytes; skip; skip--) {
+            uint32_t next = exfatFatEntry(layout, current);
+            current = next ? next : current + 1;
+        }
+        return (exfatClusterData(layout, current)[bit / 8 % clusterBytes] >> (bit & 7)) & 1;
+    }
+    assert(false);
+    return false;
+}
+static const uint8_t *exfatFindSet(uint32_t rootBytes, const char *name)
+{
+    unsigned length = (unsigned)strlen(name);
+    for (uint32_t offset = 0; offset + 64 <= rootBytes; offset += 32) {
+        const uint8_t *set = exfatRoot + offset;
+        if (set[0] != EXFAT_DIR_FILEDIR || set[32] != EXFAT_DIR_STREAM || set[35] != length) {
+            continue;
+        }
+        bool match = offset + (set[1] + 1U) * 32 <= rootBytes;
+        for (unsigned n = 0; match && n < length; n++) {
+            const uint8_t *unit = set + 64 + n / 15 * 32 + 2 + n % 15 * 2;
+            match = unit[0] == (uint8_t)name[n] && unit[1] == 0;
+        }
+        if (match) {
+            return set;
+        }
+    }
+    return NULL;
+}
+// A new exFAT directory: valid set, one initialized cluster recorded in bitmap and FAT, FAT-like timestamps.
+static void checkExfatDirectory(uint32_t start, const char *name, bool empty)
+{
+    const exfatLayout_t layout = exfatLayout(start);
+    const uint32_t clusterBytes = layout.sectorsPerCluster * SECTOR;
+    const uint32_t rootBytes = exfatReadRoot(&layout);
+    const uint8_t *set = exfatFindSet(rootBytes, name);
+    assert(set);
+    const exFatFileEntry_t *primary = (const exFatFileEntry_t *)set;
+    const exFatStreamEntry_t *stream = (const exFatStreamEntry_t *)(set + 32);
+    assert(primary->numOfEntries == 1 + (strlen(name) + 14) / 15);
+    assert(primary->checksum == checksum(set, (primary->numOfEntries + 1U) * 32));
+    assert(primary->fileAttirb & FAT_FILE_ATTRIBUTE_DIRECTORY);
+    assert(primary->creationDate && primary->lastWriteDate == primary->creationDate &&
+        primary->lastWriteTime == primary->creationTime);
+    assert((stream->flags & 1) && stream->nameHash == nameHash(name));
+    assert(stream->dataSize == clusterBytes && stream->fileSize == stream->dataSize);
+    assert(exfatAllocated(&layout, rootBytes, stream->firstCluster));
+    if (!(stream->flags & 2)) {
+        assert(exfatFatEntry(&layout, stream->firstCluster) == 0xFFFFFFFFU);
+    }
+    // An empty directory's only cluster is initialized: nothing from the free data can appear in it.
+    const uint8_t *data = exfatClusterData(&layout, stream->firstCluster);
+    for (uint32_t n = 0; empty && n < clusterBytes; n++) {
+        assert(data[n] == 0);
+    }
+}
+#endif
+
+// The legacy finder must list FAT and exFAT directories the same way: kinds, names, fields, rewind and end.
+typedef struct finderListing_t {
+    unsigned files;
+    unsigned directories;
+    unsigned terminators;
+    unsigned volumeLabels;
+    unsigned afterTerminator;
+    char names[64][32];
+    uint32_t sizes[64];
+    uint32_t clusters[64];
+    uint32_t modified[64];
+    uint8_t attributes[64];
+    char shortNames[64][FAT_FILENAME_LENGTH];
+} finderListing_t;
+
+static void listWithFinder(afatfsFilePtr_t directory, finderListing_t *listing)
+{
+    afatfsFinder_t finder;
+    memset(listing, 0, sizeof(*listing));
+    afatfs_findFirst(directory, &finder);
+    for (;;) {
+        afatfsDirEntry_t *entry;
+        afatfsOperationStatus_e status = afatfs_findNext(directory, &finder, &entry);
+        for (unsigned n = 0; status == AFATFS_OPERATION_IN_PROGRESS; n++) {
+            assert(n < 200000);
+            pump();
+            status = afatfs_findNext(directory, &finder, &entry);
+        }
+        assert(status == AFATFS_OPERATION_SUCCESS);
+        if (!entry) {
+            break;
+        }
+        if (listing->terminators) {
+            // Slots after the terminator are reported, but a caller is expected to stop at it.
+            listing->afterTerminator++;
+            continue;
+        }
+        switch (entry->kind) {
+            case AFATFS_DIR_ENTRY_TERMINATOR:
+                listing->terminators++;
+                break;
+            case AFATFS_DIR_ENTRY_VOLUME_LABEL:
+                assert(entry->attrib & FAT_FILE_ATTRIBUTE_VOLUME_ID);
+                listing->volumeLabels++;
+                break;
+            case AFATFS_DIR_ENTRY_FILE: {
+                unsigned index = listing->files++;
+                assert(index < 64 && strlen(entry->name) < 32 && entry->name[0]);
+                strcpy(listing->names[index], entry->name);
+                memcpy(listing->shortNames[index], entry->fileName, FAT_FILENAME_LENGTH);
+                listing->sizes[index] = entry->fileSize;
+                listing->clusters[index] = entry->firstCluster;
+                listing->modified[index] = entry->modified;
+                listing->attributes[index] = entry->attrib;
+                if (entry->attrib & FAT_FILE_ATTRIBUTE_DIRECTORY) {
+                    assert(entry->fileSize == 0);
+                    listing->directories++;
+                }
+                break;
+            }
+            default:
+                assert(entry->kind == AFATFS_DIR_ENTRY_EMPTY || entry->kind == AFATFS_DIR_ENTRY_OTHER);
+                assert(!entry->name[0]);
+                break;
+        }
+    }
+    afatfs_findLast(directory);
+}
+
+static int findListed(const finderListing_t *listing, const char *name)
+{
+    for (unsigned index = 0; index < listing->files; index++) {
+        if (!strcmp(listing->names[index], name)) {
+            return (int)index;
+        }
+    }
+    return -1;
+}
+
+// Every name readdir returns is listed once by the finder with the same fields, and nothing else is.
+static void compareFinderWithReaddir(const finderListing_t *listing)
+{
+    afatfsRequest_t request;
+    afatfsDirectory_t directory;
+    afatfsFileInfo_t info;
+    API_TEST(afatfs_opendir(&request, ".", &directory, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    unsigned count = 0;
+    for (;;) {
+        afatfsOperationStatus_e status = afatfs_readdir(&directory, &info);
+        for (unsigned n = 0; status == AFATFS_OPERATION_IN_PROGRESS; n++) {
+            assert(n < 200000);
+            afatfs_poll();
+            status = afatfs_readdir(&directory, &info);
+        }
+        assert(status == AFATFS_OPERATION_SUCCESS);
+        if (!info.name[0]) {
+            break;
+        }
+        int index = findListed(listing, info.name);
+        assert(index == (int)count);
+        assert(listing->clusters[index] == info.firstCluster && listing->sizes[index] == info.size);
+        assert(listing->attributes[index] == info.attributes && listing->modified[index] == info.modified);
+        count++;
+    }
+    assert(afatfs_closedir(&directory) == AFATFS_OPERATION_SUCCESS);
+    assert(count == listing->files);
+}
+
+static void exerciseFinder(bool exfat)
+{
+    afatfsRequest_t request;
+    afatfsFileInfo_t info;
+#ifdef TEST_LFN
+    const bool longNames = true;
+#else
+    const bool longNames = exfat;
+#endif
+    static finderListing_t first;
+    static finderListing_t second;
+    afatfsFilePtr_t file = openFile("ALPHA.TXT", "w");
+    assert(file);
+    writeBytes(file, (const uint8_t *)"alpha", 5);
+    closeFile(file);
+    afatfsFilePtr_t handle = mkdirWait("BETA");
+    assert(handle);
+    closeFile(handle);
+    if (longNames) {
+        file = openFile("Gamma long name.bin", "w");
+        assert(file);
+        writeBytes(file, (const uint8_t *)"gamma!", 6);
+        closeFile(file);
+    }
+    for (unsigned n = 0; n < 20; n++) {
+        char name[16];
+        sprintf(name, "F%02u.DAT", n);
+        file = openFile(name, "w");
+        assert(file);
+        closeFile(file);
+    }
+    API_TEST(afatfs_unlink(&request, "F05.DAT", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+
+    afatfsFilePtr_t root = mkdirWait(".");
+    assert(root);
+    listWithFinder(root, &first);
+    // A directory filled to its allocated end has no terminator; both filesystems then end with NULL.
+    assert(first.terminators <= 1);
+    int alpha = findListed(&first, "ALPHA.TXT");
+    int beta = findListed(&first, "BETA");
+    assert(alpha >= 0 && beta >= 0 && findListed(&first, "F05.DAT") < 0 && findListed(&first, "F19.DAT") >= 0);
+    assert(!memcmp(first.shortNames[alpha], "ALPHA   TXT", FAT_FILENAME_LENGTH));
+    assert(!memcmp(first.shortNames[beta], "BETA       ", FAT_FILENAME_LENGTH));
+    assert(first.sizes[alpha] == 5 && !(first.attributes[alpha] & FAT_FILE_ATTRIBUTE_DIRECTORY));
+    assert(first.sizes[beta] == 0 && (first.attributes[beta] & FAT_FILE_ATTRIBUTE_DIRECTORY));
+    compareFinderWithReaddir(&first);
+    // The finder agrees with stat on every field it shares.
+    API_TEST(afatfs_stat(&request, "ALPHA.TXT", &info, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(info.firstCluster == first.clusters[alpha] && info.modified == first.modified[alpha]);
+    API_TEST(afatfs_stat(&request, "BETA", &info, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(info.firstCluster == first.clusters[beta] && info.modified == first.modified[beta] && info.modified);
+    if (longNames) {
+        // FAT with LFN and exFAT both list the whole long name, once.
+        int gamma = findListed(&first, "Gamma long name.bin");
+        assert(gamma >= 0 && first.sizes[gamma] == 6);
+        if (exfat) {
+            // A name that does not fit 8.3 has no short form on exFAT.
+            assert(!memcmp(first.shortNames[gamma], "           ", FAT_FILENAME_LENGTH));
+        } else {
+            // FAT keeps the generated alias.
+            assert(!memcmp(first.shortNames[gamma], "GAMMAL~1BIN", FAT_FILENAME_LENGTH));
+        }
+    }
+    // findFirst rewinds: a second pass sees the same entries in the same order.
+    listWithFinder(root, &second);
+    assert(first.files == second.files && first.afterTerminator == second.afterTerminator);
+    for (unsigned index = 0; index < first.files; index++) {
+        assert(!strcmp(first.names[index], second.names[index]) && first.clusters[index] == second.clusters[index]);
+    }
+    closeFile(root);
+
+    // A subdirectory lists only its own entries: FAT skips "." and "..", which exFAT does not have.
+    chdirTo("BETA");
+    file = openFile("INNER.TXT", "w");
+    assert(file);
+    closeFile(file);
+    handle = mkdirWait(".");
+    assert(handle);
+    listWithFinder(handle, &first);
+    closeFile(handle);
+    assert(first.terminators == 1 && first.files == 1 && !strcmp(first.names[0], "INNER.TXT"));
+    compareFinderWithReaddir(&first);
+    API_TEST(afatfs_unlink(&request, "INNER.TXT", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(afatfs_chdir(NULL));
+
+    // Clean up.
+    API_TEST(afatfs_rmdir(&request, "BETA", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    API_TEST(afatfs_unlink(&request, "ALPHA.TXT", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    if (longNames) {
+        API_TEST(afatfs_unlink(&request, "Gamma long name.bin", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    }
+    for (unsigned n = 0; n < 20; n++) {
+        char name[16];
+        sprintf(name, "F%02u.DAT", n);
+        if (n != 5) {
+            API_TEST(afatfs_unlink(&request, name, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+        }
+    }
+    printf("finder (%s): kinds, names, fields, rewind and subdirectory listing passed\n", exfat ? "exFAT" : "FAT");
+}
+
+static afatfsOperationStatus_e chdirParentWait(void)
+{
+    static afatfsChdirParent_t state;
+    afatfsOperationStatus_e status;
+    for (unsigned n = 0; (status = afatfs_chdirParent(&state)) == AFATFS_OPERATION_IN_PROGRESS; n++) {
+        assert(n < 2000000);
+        pump();
+    }
+    return status;
+}
+
+static void expectCwd(const char *expected)
+{
+    afatfsRequest_t request;
+    char path[256];
+    API_TEST(afatfs_getcwd(&request, path, sizeof(path), apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    if (strcmp(path, expected)) {
+        fprintf(stderr, "cwd '%s', expected '%s'\n", path, expected);
+    }
+    assert(!strcmp(path, expected));
+}
+
+// afatfs_chdirParent climbs one level at a time on FAT (".." entries) and exFAT (search from the root).
+static void exerciseChdirParent(bool exfat)
+{
+    afatfsRequest_t request;
+    const char *names[] = {"PA", "PB", "PC"};
+    for (unsigned n = 0; n < 3; n++) {
+        afatfsFilePtr_t directory = mkdirWait(names[n]);
+        assert(directory);
+        // A sibling and a file at each level must not confuse the search.
+        if (n == 1) {
+            afatfsFilePtr_t sibling = mkdirWait("SIBLING");
+            assert(sibling);
+            closeFile(sibling);
+        }
+        assert(afatfs_chdir(directory));
+        closeFile(directory);
+    }
+    expectCwd("/PA/PB/PC");
+    assert(chdirParentWait() == AFATFS_OPERATION_SUCCESS);
+    expectCwd("/PA/PB");
+    // The parent is a working directory like any other: create, find and delete in it.
+    afatfsFilePtr_t file = openFile("INPB.TXT", "w");
+    assert(file);
+    closeFile(file);
+    API_TEST(afatfs_rmdir(&request, "PC", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    API_TEST(afatfs_unlink(&request, "INPB.TXT", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(chdirParentWait() == AFATFS_OPERATION_SUCCESS);
+    expectCwd("/PA");
+    API_TEST(afatfs_rmdir(&request, "PB", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    API_TEST(afatfs_rmdir(&request, "SIBLING", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(chdirParentWait() == AFATFS_OPERATION_SUCCESS);
+    expectCwd("/");
+    // At the root it stays at the root.
+    assert(chdirParentWait() == AFATFS_OPERATION_SUCCESS);
+    expectCwd("/");
+    API_TEST(afatfs_rmdir(&request, "PA", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+
+    // exFAT searches at most AFATFS_CHDIR_PARENT_DEPTH levels; FAT follows ".." at any depth.
+    char name[8];
+    for (unsigned n = 0; n < AFATFS_CHDIR_PARENT_DEPTH + 2; n++) {
+        sprintf(name, "D%u", n);
+        afatfsFilePtr_t directory = mkdirWait(name);
+        assert(directory);
+        assert(afatfs_chdir(directory));
+        closeFile(directory);
+    }
+    if (exfat) {
+        assert(chdirParentWait() == AFATFS_OPERATION_FAILURE && afatfs_getLastError() == AFATFS_ERROR_UNSUPPORTED);
+        assert(afatfs_chdir(NULL));
+    } else {
+        for (unsigned n = AFATFS_CHDIR_PARENT_DEPTH + 2; n > 0; n--) {
+            assert(chdirParentWait() == AFATFS_OPERATION_SUCCESS);
+        }
+        expectCwd("/");
+    }
+    for (unsigned depth = AFATFS_CHDIR_PARENT_DEPTH + 2; depth > 0; depth--) {
+        // Walk down to the deepest remaining directory's parent and remove that directory.
+        for (unsigned n = 0; n + 1 < depth; n++) {
+            sprintf(name, "D%u", n);
+            afatfsFilePtr_t directory = mkdirWait(name);
+            assert(directory);
+            assert(afatfs_chdir(directory));
+            closeFile(directory);
+        }
+        sprintf(name, "D%u", depth - 1);
+        API_TEST(afatfs_rmdir(&request, name, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+        assert(afatfs_chdir(NULL));
+    }
+    printf("chdirParent (%s): nested climb, use of the parent, root and depth limit passed\n", exfat ? "exFAT" : "FAT");
+}
+
+// Behaviour that used to differ between FAT and exFAT: label case, case-only rename and directory allocation.
+static void exerciseApiParity(bool exfat)
+{
+    afatfsRequest_t request;
+    afatfsFileInfo_t info;
+    afatfsVolumeInfo_t volume;
+    API_TEST(afatfs_getlabel(&request, &volume, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    char saved[FAT_VOLUME_LABEL_BUFFER_SIZE];
+    strcpy(saved, volume.label);
+    API_TEST(afatfs_setlabel(&request, "lower Lab1", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    API_TEST(afatfs_getlabel(&request, &volume, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(!strcmp(volume.label, "LOWER LAB1"));
+    API_TEST(afatfs_setlabel(&request, saved, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+
+    // A rename that only changes case keeps the data and the object; a real conflict still reports EXISTS.
+    afatfsFilePtr_t file = openFile("casefile.txt", "w");
+    assert(file);
+    writeBytes(file, (const uint8_t *)"case", 4);
+    closeFile(file);
+    file = openFile("OTHER.TXT", "w");
+    assert(file);
+    closeFile(file);
+    API_TEST(afatfs_stat(&request, "casefile.txt", &info, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    uint32_t cluster = info.firstCluster;
+#ifdef TEST_LFN
+    const bool caseNames = true;
+#else
+    const bool caseNames = exfat;
+#endif
+    const char *upper = "CaseFile.TXT";
+    if (caseNames) {
+        API_TEST(afatfs_rename(&request, "casefile.txt", upper, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+        API_TEST(afatfs_stat(&request, "CASEFILE.TXT", &info, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+        assert(!strcmp(info.name, upper) && info.size == 4 && info.firstCluster == cluster);
+    } else {
+        // Without long names a FAT name is a single 8.3 spelling, so the new spelling is the same object.
+        API_TEST(afatfs_rename(&request, "casefile.txt", upper, apiDone, &callbackContext), AFATFS_ERROR_EXISTS);
+        upper = "CASEFILE.TXT";
+    }
+    API_TEST(afatfs_rename(&request, upper, "other.txt", apiDone, &callbackContext), AFATFS_ERROR_EXISTS);
+    API_TEST(afatfs_unlink(&request, upper, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    API_TEST(afatfs_unlink(&request, "OTHER.TXT", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    API_TEST(afatfs_stat(&request, "casefile.txt", &info, apiDone, &callbackContext), AFATFS_ERROR_NOT_FOUND);
+
+    // afatfs_fGetFileInfo describes an open object the same way on both filesystems.
+    const char *infoName = caseNames ? "Info file name.dat" : "INFO.DAT";
+    file = openFile(infoName, "w");
+    assert(file);
+    writeBytes(file, (const uint8_t *)"0123456789", 10);
+    afatfsDirEntry_t described;
+    fileInfoWait(file, &described);
+    closeFile(file);
+    API_TEST(afatfs_stat(&request, infoName, &info, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(!strcmp(described.name, infoName) && described.fileSize == 10 && described.validSize <= 10);
+    assert(described.firstCluster == info.firstCluster && described.attrib == info.attributes);
+    assert(!memcmp(described.fileName, caseNames ? (exfat ? "           " : "INFOFI~1DAT") : "INFO    DAT", 11));
+    file = openFile(infoName, "r");
+    assert(file);
+    fileInfoWait(file, &described);
+    closeFile(file);
+    assert(described.validSize == 10 && described.modified == info.modified && described.created == info.created);
+    API_TEST(afatfs_unlink(&request, infoName, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    afatfsFilePtr_t root = mkdirWait(".");
+    assert(root);
+    fileInfoWait(root, &described);
+    closeFile(root);
+    assert(!strcmp(described.name, "/") && (described.attrib & FAT_FILE_ATTRIBUTE_DIRECTORY) && !described.fileSize);
+
+    // Directories report no size and no allocation through stat, fstat and readdir.
+    afatfsFilePtr_t directory = mkdirWait("ALLOCDIR");
+    assert(directory);
+    while (afatfs_fstat(directory, &info) == AFATFS_OPERATION_IN_PROGRESS) {
+        pump();
+    }
+    assert(info.size == 0 && info.allocatedSize == 0);
+    fileInfoWait(directory, &described);
+    assert(!strcmp(described.name, "ALLOCDIR") && described.fileSize == 0);
+    assert(described.firstCluster == info.firstCluster);
+    closeFile(directory);
+    API_TEST(afatfs_stat(&request, "ALLOCDIR", &info, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(info.size == 0 && info.allocatedSize == 0 && (info.attributes & FAT_FILE_ATTRIBUTE_DIRECTORY));
+    afatfsDirectory_t listing;
+    API_TEST(afatfs_findfirst(&request, &listing, &info, ".", "ALLOCDIR", apiDone, &callbackContext),
+        AFATFS_ERROR_NONE);
+    assert(!strcmp(info.name, "ALLOCDIR") && info.allocatedSize == 0);
+    assert(afatfs_closedir(&listing) == AFATFS_OPERATION_SUCCESS);
+    API_TEST(afatfs_rmdir(&request, "ALLOCDIR", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    printf("API parity (%s): label case, case-only rename, fGetFileInfo, directory allocation passed\n",
+        exfat ? "exFAT" : "FAT");
+}
+
+#ifndef TEST_FAT_ONLY
+// Write an exFAT file entry set for an ASCII name; returns the number of 32-byte entries written.
+static unsigned writeExfatSet(
+    uint8_t *set, const char *name, uint16_t attributes, uint32_t firstCluster, uint32_t size, uint8_t flags)
+{
+    unsigned length = (unsigned)strlen(name);
+    unsigned count = 2 + (length + 14) / 15;
+    memset(set, 0, count * 32);
+    exFatFileEntry_t *primary = (exFatFileEntry_t *)set;
+    exFatStreamEntry_t *stream = (exFatStreamEntry_t *)(set + 32);
+    primary->type = EXFAT_DIR_FILEDIR;
+    primary->numOfEntries = (uint8_t)(count - 1);
+    primary->fileAttirb = attributes;
+    primary->creationDate = primary->lastWriteDate = 0x5A21;
+    stream->type = EXFAT_DIR_STREAM;
+    stream->flags = flags;
+    stream->nameLength = (uint8_t)length;
+    stream->nameHash = nameHash(name);
+    stream->firstCluster = firstCluster;
+    stream->fileSize = size;
+    stream->dataSize = size;
+    for (unsigned n = 0; n < length; n++) {
+        uint8_t *unit = set + 64 + n / 15 * 32;
+        unit[0] = EXFAT_DIR_FILENAME;
+        unit[2 + n % 15 * 2] = (uint8_t)name[n];
+    }
+    primary->checksum = checksum(set, count * 32);
+    return count;
+}
+
+// Directories written by other drivers can be NoFatChain: listing, rewind and lookups must follow them too.
+static void exerciseFinderNoFatChain(void)
+{
+    format(false);
+    // Root cluster 5: bitmap, up-case, existing.bin (entries 0..4), then the new directory and a terminator.
+    uint8_t *root = cluster(5);
+    unsigned used = writeExfatSet(root + 5 * 32, "nofat dir", FAT_FILE_ATTRIBUTE_DIRECTORY, 600, 2 * SECTOR, 3);
+    memset(root + (5 + used) * 32, 0, (16 - 5 - used) * 32);
+    occupied(600);
+    occupied(601);
+    unsigned offset = 0;
+    for (unsigned n = 0; n < 6; n++) {
+        char name[16];
+        sprintf(name, "child %u.txt", n);
+        // The FAT is deliberately left empty for clusters 600 and 601.
+        offset += writeExfatSet(cluster(600) + offset * 32, name, FAT_FILE_ATTRIBUTE_ARCHIVE, 0, 0, 1);
+    }
+    assert(offset > 16); // The last sets live in the second, non-chained cluster.
+    bootChecksum();
+    memcpy(media + PARTITION * SECTOR + 12 * SECTOR, media + PARTITION * SECTOR, 12 * SECTOR);
+    mount();
+    static finderListing_t listing;
+    afatfsFilePtr_t root0 = mkdirWait(".");
+    assert(root0);
+    listWithFinder(root0, &listing);
+    closeFile(root0);
+    int index = findListed(&listing, "nofat dir");
+    assert(index >= 0 && listing.clusters[index] == 600 && listing.sizes[index] == 0);
+    afatfsFilePtr_t directory = mkdirWait("nofat dir");
+    assert(directory);
+    listWithFinder(directory, &listing);
+    assert(listing.files == 6 && listing.terminators == 1);
+    for (unsigned n = 0; n < 6; n++) {
+        char name[16];
+        sprintf(name, "child %u.txt", n);
+        assert(findListed(&listing, name) == (int)n);
+    }
+    assert(afatfs_chdir(directory));
+    closeFile(directory);
+    afatfsFilePtr_t file = openFile("CHILD 5.TXT", "r");
+    assert(file);
+    closeFile(file);
+    assert(afatfs_chdir(NULL));
+    unmount();
+    puts("finder: NoFatChain directory listing, rewind and lookup across clusters passed");
+}
+#endif
+
+// On a full volume mkdir reports NULL with AFATFS_ERROR_NO_SPACE and keeps no handle open.
+static void exerciseMkdirFull(void)
+{
+    afatfsFilePtr_t handles[AFATFS_MAX_OPEN_FILES];
+    for (unsigned n = 0; n <= AFATFS_MAX_OPEN_FILES; n++) {
+        char name[16];
+        sprintf(name, "FULL%u", n);
+        assert(!mkdirWait(name));
+        assert(afatfs_getLastError() == AFATFS_ERROR_NO_SPACE);
+    }
+    for (unsigned n = 0; n < AFATFS_MAX_OPEN_FILES; n++) {
+        handles[n] = mkdirWait(".");
+        assert(handles[n]);
+    }
+    for (unsigned n = 0; n < AFATFS_MAX_OPEN_FILES; n++) {
+        closeFile(handles[n]);
+    }
+    puts("mkdir on a full volume: NULL callback, no-space error and no leaked handle passed");
+}
+
+typedef struct pendingMkdir_t {
+    afatfsFilePtr_t file;
+    bool called;
+} pendingMkdir_t;
+static void pendingDone(afatfsFilePtr_t file, void *user)
+{
+    pendingMkdir_t *pending = (pendingMkdir_t *)user;
+    assert(!pending->called); // Exactly one callback per accepted or rejected request.
+    pending->file = file;
+    pending->called = true;
+}
+
+static void exerciseMkdir(bool exfat, uint32_t start)
+{
+    afatfsRequest_t request;
+    afatfsFileInfo_t info;
+    char path[128];
+    unsigned directories;
+    uint32_t freeBefore = freeClusters();
+
+    // New directory: the handle is returned, it is a directory with one cluster and FAT-like metadata.
+    afatfsFilePtr_t handle = mkdirWait("MKDIR1");
+    assert(handle);
+    assert(afatfs_getFileFreeBufferSpace(handle) == 0);
+    fstatWait(handle, &info);
+    assert((info.attributes & FAT_FILE_ATTRIBUTE_DIRECTORY) && info.size == 0 && info.firstCluster >= 2);
+    assert(info.created && info.modified == info.created);
+    const uint32_t firstCluster = info.firstCluster;
+    closeFile(handle);
+    // One cluster for the directory, plus one if its parent had to grow.
+    uint32_t freeAfter = freeClusters();
+    assert(freeAfter < freeBefore && freeBefore - freeAfter <= 2);
+    API_TEST(afatfs_stat(&request, "MKDIR1", &info, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert((info.attributes & FAT_FILE_ATTRIBUTE_DIRECTORY) && info.size == 0 && info.firstCluster == firstCluster);
+    assert(info.created && info.modified == info.created);
+    assert(listDirectory("MKDIR1", &directories) == 0);
+
+    // Existing directory: opened again (also twice at once, and case-insensitively), nothing allocated.
+    handle = mkdirWait("MKDIR1");
+    assert(handle);
+    afatfsFilePtr_t again = mkdirWait("mkdir1");
+    assert(again && again != handle);
+    fstatWait(again, &info);
+    assert(info.firstCluster == firstCluster);
+    closeFile(again);
+    closeFile(handle);
+    assert(freeClusters() == freeAfter);
+
+    // Existing file, invalid names and a second pending create: the callback reports NULL, nothing is created.
+    afatfsFilePtr_t file = openFile("PLAIN.TXT", "w");
+    assert(file);
+    closeFile(file);
+    assert(!mkdirWait("PLAIN.TXT") && afatfs_getLastError() == AFATFS_ERROR_EXISTS);
+    assert(!mkdirWait("bad/name") && afatfs_getLastError() == AFATFS_ERROR_INVALID_NAME);
+    assert(!mkdirWait("..") && afatfs_getLastError() == AFATFS_ERROR_INVALID_NAME);
+    assert(!mkdirWait("TRAIL.") && afatfs_getLastError() == AFATFS_ERROR_INVALID_NAME);
+    API_TEST(afatfs_stat(&request, "TRAIL", &info, apiDone, &callbackContext), AFATFS_ERROR_NOT_FOUND);
+    pendingMkdir_t first = {NULL, false};
+    pendingMkdir_t second = {NULL, false};
+    assert(afatfs_mkdir("PENDING", pendingDone, &first));
+    const bool accepted = afatfs_mkdir("PENDING2", pendingDone, &second);
+    // A rejected request reports NULL synchronously; an accepted one completes later.
+    assert(accepted || (second.called && !second.file));
+    for (unsigned n = 0; !first.called || !second.called; n++) {
+        assert(n < 200000);
+        pump();
+    }
+    assert(first.file && (!accepted || second.file));
+    closeFile(first.file);
+    API_TEST(afatfs_rmdir(&request, "PENDING", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    if (accepted) {
+        closeFile(second.file);
+        API_TEST(afatfs_rmdir(&request, "PENDING2", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    }
+
+    // "." opens the working directory, at the root and below it.
+    handle = mkdirWait(".");
+    assert(handle);
+    fstatWait(handle, &info);
+    assert(info.attributes & FAT_FILE_ATTRIBUTE_DIRECTORY);
+    closeFile(handle);
+
+    // Nested directories, working directory changes, files inside and getcwd.
+    chdirTo("MKDIR1");
+    handle = mkdirWait("NESTED");
+    assert(handle);
+    fstatWait(handle, &info);
+    const uint32_t nestedCluster = info.firstCluster;
+    assert(nestedCluster != firstCluster);
+    assert(afatfs_chdir(handle));
+    closeFile(handle);
+    handle = mkdirWait(".");
+    assert(handle);
+    fstatWait(handle, &info);
+    assert(info.firstCluster == nestedCluster);
+    closeFile(handle);
+    file = openFile("DATA.TXT", "w");
+    assert(file);
+    writeBytes(file, (const uint8_t *)"nested", 6);
+    closeFile(file);
+    API_TEST(afatfs_getcwd(&request, path, sizeof(path), apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(!strcmp(path, "/MKDIR1/NESTED"));
+    assert(afatfs_chdir(NULL));
+    assert(listDirectory("MKDIR1", &directories) == 1 && directories == 1);
+
+    handle = mkdirWait("EMPTYDIR");
+    assert(handle);
+    closeFile(handle);
+
+    // Everything survives a remount.
+    unmount();
+#ifndef TEST_FAT_ONLY
+    if (exfat) {
+        checkExfatDirectory(start, "MKDIR1", false);
+        checkExfatDirectory(start, "EMPTYDIR", true);
+    }
+#else
+    (void)start;
+#endif
+    mount();
+    assert(listDirectory("EMPTYDIR", &directories) == 0);
+    API_TEST(afatfs_rmdir(&request, "EMPTYDIR", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    chdirTo("MKDIR1");
+    chdirTo("NESTED");
+    file = openFile("DATA.TXT", "r");
+    assert(file);
+    uint8_t buffer[6];
+    readBytes(file, buffer, sizeof(buffer));
+    assert(!memcmp(buffer, "nested", sizeof(buffer)));
+    closeFile(file);
+    API_TEST(afatfs_unlink(&request, "DATA.TXT", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(afatfs_chdir(NULL));
+
+    // Removal: non-empty is refused, empty directories release their clusters.
+    API_TEST(afatfs_rmdir(&request, "MKDIR1", apiDone, &callbackContext), AFATFS_ERROR_NOT_EMPTY);
+    chdirTo("MKDIR1");
+    API_TEST(afatfs_rmdir(&request, "NESTED", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(afatfs_chdir(NULL));
+    freeBefore = freeClusters();
+    API_TEST(afatfs_rmdir(&request, "MKDIR1", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    assert(freeClusters() == freeBefore + 1);
+    API_TEST(afatfs_stat(&request, "MKDIR1", &info, apiDone, &callbackContext), AFATFS_ERROR_NOT_FOUND);
+    API_TEST(afatfs_unlink(&request, "PLAIN.TXT", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+
+    // Enough directories to grow the parent directory.
+    for (unsigned n = 0; n < 24; n++) {
+        char name[16];
+        sprintf(name, "D%u", n);
+        handle = mkdirWait(name);
+        assert(handle);
+        closeFile(handle);
+    }
+    unmount();
+    mount();
+    for (unsigned n = 0; n < 24; n++) {
+        char name[16];
+        sprintf(name, "D%u", n);
+        API_TEST(afatfs_stat(&request, name, &info, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+        assert(info.attributes & FAT_FILE_ATTRIBUTE_DIRECTORY);
+        API_TEST(afatfs_rmdir(&request, name, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+    }
+
+    // Long names (exFAT, or FAT with LFN): case-insensitive lookup and growth of the new directory.
+#ifdef TEST_LFN
+    const bool longNames = true;
+#else
+    const bool longNames = exfat;
+#endif
+    if (longNames) {
+        const char *longName = "My Long Directory Name 2026";
+        handle = mkdirWait(longName);
+        assert(handle);
+        closeFile(handle);
+        chdirTo("MY LONG DIRECTORY NAME 2026");
+        for (unsigned n = 0; n < 40; n++) {
+            char name[32];
+            sprintf(name, "entry file %02u.txt", n);
+            file = openFile(name, "w");
+            assert(file);
+            closeFile(file);
+        }
+        handle = mkdirWait("deep sub directory");
+        assert(handle);
+        closeFile(handle);
+        assert(afatfs_chdir(NULL));
+        unmount();
+#ifndef TEST_FAT_ONLY
+        if (exfat) {
+            const exfatLayout_t layout = exfatLayout(start);
+            const uint32_t rootBytes = exfatReadRoot(&layout);
+            const exFatStreamEntry_t *stream = (const exFatStreamEntry_t *)(exfatFindSet(rootBytes, longName) + 32);
+            // The grown directory publishes its full allocation as both data length and valid data length.
+            assert(stream->dataSize > layout.sectorsPerCluster * SECTOR || layout.sectorsPerCluster > 8);
+            assert(stream->fileSize == stream->dataSize && stream->dataSize % (layout.sectorsPerCluster * SECTOR) == 0);
+        }
+#endif
+        mount();
+        assert(listDirectory("my long directory name 2026", &directories) == 41 && directories == 1);
+        chdirTo(longName);
+        for (unsigned n = 0; n < 40; n++) {
+            char name[32];
+            sprintf(name, "entry file %02u.txt", n);
+            API_TEST(afatfs_unlink(&request, name, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+        }
+        freeBefore = freeClusters();
+        API_TEST(afatfs_rmdir(&request, "deep sub directory", apiDone, &callbackContext), AFATFS_ERROR_NONE);
+        assert(freeClusters() == freeBefore + 1);
+        assert(afatfs_chdir(NULL));
+        // The grown directory releases all of its clusters.
+        API_TEST(afatfs_rmdir(&request, longName, apiDone, &callbackContext), AFATFS_ERROR_NONE);
+        assert(freeClusters() > freeBefore + 2);
+    }
+    printf("mkdir (%s): create, reopen, errors, nested, cwd, readdir, remount, rmdir%s passed\n",
+        exfat ? "exFAT" : "FAT", longNames ? ", long names" : "");
 }
 
 #endif
@@ -3241,6 +4119,10 @@ static void exerciseFat(bool fat32, unsigned sectorsPerCluster)
     mount();
 #if ASYNCFS_ENABLE_FATFS_API
     exerciseNewApi(false);
+    exerciseMkdir(false, PARTITION);
+    exerciseFinder(false);
+    exerciseApiParity(false);
+    exerciseChdirParent(false);
 #endif
 #ifdef TEST_LFN
     exerciseLfn();
@@ -3424,6 +4306,23 @@ static void exerciseFat(bool fat32, unsigned sectorsPerCluster)
     }
 #endif
     exerciseFatMediaRemoval();
+#if ASYNCFS_ENABLE_FATFS_API && !defined(AFATFS_USE_FREEFILE)
+    // Fill every free FAT entry in both copies, keeping existing chains.
+    for (unsigned copy = 0; copy < 2; copy++) {
+        uint8_t *table = media + (PARTITION + 1 + copy * fatSectors) * SECTOR;
+        for (unsigned number = 2; number < count + 2; number++) {
+            if (fat32 && !get32(table + number * 4)) {
+                put32(table + number * 4, 0x0FFFFFFF);
+            } else if (!fat32 && !table[number * 2] && !table[number * 2 + 1]) {
+                table[number * 2] = 0xFF;
+                table[number * 2 + 1] = 0xFF;
+            }
+        }
+    }
+    mount();
+    exerciseMkdirFull();
+    unmount();
+#endif
     printf("FAT%u regression (%u sectors/cluster): passed\n", fat32 ? 32 : 16, sectorsPerCluster);
 }
 #define GPT_START 2048U
@@ -3811,9 +4710,8 @@ static void exerciseBenignRename(void)
     mount();
     afatfsFilePtr_t file = openFile(name, "r");
     assert(file);
-    const exFatFileEntry_t *entry;
-    const exFatStreamEntry_t *stream;
-    assert(afatfs_fGetExFatFileInfo(file, &entry, &stream) && entry->numOfEntries == 11);
+    afatfsDirEntry_t stream;
+    fileInfoWait(file, &stream);
     // Only the primary and stream entries are kept in the handle: follow the root chain to the published set.
     {
         const uint8_t *entries[64 * 16];
@@ -3833,7 +4731,7 @@ static void exerciseBenignRename(void)
         }
         assert(found);
     }
-    assert(stream->dataSize == 700 && stream->fileSize == 500 && (stream->flags & 2));
+    assert(stream.fileSize == 700 && stream.validSize == 500 && stream.contiguous);
     uint8_t data[700];
     readBytes(file, data, sizeof(data));
     for (unsigned n = 0; n < sizeof(data); n++) {
@@ -3953,6 +4851,10 @@ static void exerciseFormatApi(void)
             assert(!strcmp(volume.label, "FULLROOT"));
         }
         exerciseNewApi(types[n] == FAT_FILESYSTEM_TYPE_EXFAT);
+        exerciseMkdir(types[n] == FAT_FILESYSTEM_TYPE_EXFAT, options.startSector);
+        exerciseFinder(types[n] == FAT_FILESYSTEM_TYPE_EXFAT);
+        exerciseApiParity(types[n] == FAT_FILESYSTEM_TYPE_EXFAT);
+        exerciseChdirParent(types[n] == FAT_FILESYSTEM_TYPE_EXFAT);
         const char *imageDirectory = getenv("AFATFS_API_IMAGE_DIR");
         if (imageDirectory) {
             uint8_t payload[2003];
@@ -4014,6 +4916,7 @@ int main(void)
     format(false);
     mount();
     exerciseNewApi(true);
+    
     exerciseAccessProtection(true);
     exerciseSmallRecordLogger();
     unmount();
@@ -4028,6 +4931,22 @@ int main(void)
     exerciseInterruptedRecovery();
     exerciseJournalBackendFailures();
     exerciseJournalPowerOff();
+#if ASYNCFS_ENABLE_FATFS_API
+    format(false);
+    mount();
+    exerciseMkdir(true, PARTITION);
+    exerciseFinder(true);
+    exerciseApiParity(true);
+    exerciseChdirParent(true);
+    unmount();
+    exerciseFinderNoFatChain();
+    for (uint32_t number = 2; number < CLUSTERS + 2; number++) {
+        occupied(number);
+    }
+    mount();
+    exerciseMkdirFull();
+    unmount();
+#endif
 #if defined(AFATFS_ENABLE_JOURNAL) && AFATFS_JOURNAL_COMMIT_INTERVAL > 1
     exerciseLazyCommitPowerCut();
 #endif

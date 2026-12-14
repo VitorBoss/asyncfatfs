@@ -125,43 +125,45 @@ static void lfnStat(afatfsFilePtr_t file, afatfsFileInfo_t *info)
 
 static void lfnAliasName(afatfsFilePtr_t file, char *name)
 {
-    fatDirectoryEntry_t *entry;
-    for (unsigned retry = 0; !afatfs_fGetFileInfo(file, &entry); retry++) {
+    afatfsDirEntry_t entry;
+    afatfsOperationStatus_e status;
+    for (unsigned retry = 0; (status = afatfs_fGetFileInfo(file, &entry)) == AFATFS_OPERATION_IN_PROGRESS; retry++) {
         assert(retry < 100000);
         pump();
     }
+    assert(status == AFATFS_OPERATION_SUCCESS);
     unsigned written = 0;
     for (unsigned index = 0; index < 11; index++) {
-        if (index == 8 && entry->fileName[index] != ' ') {
+        if (index == 8 && entry.fileName[index] != ' ') {
             name[written++] = '.';
         }
-        if (entry->fileName[index] != ' ') {
-            name[written++] = entry->fileName[index];
+        if (entry.fileName[index] != ' ') {
+            name[written++] = entry.fileName[index];
         }
     }
     name[written] = 0;
 }
 
+// afatfs_findNext skips "." and ".." like exFAT, so the on-disk entries are checked directly.
 static void lfnDirectoryParent(afatfsFilePtr_t directory, uint32_t expectedParent)
 {
     afatfsFileInfo_t info;
     lfnStat(directory, &info);
-    afatfsFinder_t finder;
-    afatfs_findFirst(directory, &finder);
+    for (unsigned retry = 0; !afatfs_flush(); retry++) {
+        assert(retry < 100000);
+        pump();
+    }
+    const bpbFat_t *bpb = &((const fatVolumeID_t *)(media + PARTITION * SECTOR))->fat;
+    uint32_t fatSectors = bpb->FATSize16 ? bpb->FATSize16 : bpb->fatDescriptor.fat32.FATSize32;
+    uint32_t rootSectors = ((uint32_t)bpb->rootEntryCount * 32 + SECTOR - 1) / SECTOR;
+    uint32_t dataSector = PARTITION + bpb->reservedSectorCount + bpb->numFATs * fatSectors + rootSectors;
+    const fatDirectoryEntry_t *entries = (const fatDirectoryEntry_t *)(media +
+        (dataSector + (info.firstCluster - 2) * bpb->sectorsPerCluster) * SECTOR);
     for (unsigned index = 0; index < 2; index++) {
-        fatDirectoryEntry_t *entry;
-        afatfsOperationStatus_e status;
-        for (unsigned retry = 0; (status = afatfs_findNext(directory, &finder, &entry)) == AFATFS_OPERATION_IN_PROGRESS;
-            retry++) {
-            assert(retry < 100000);
-            pump();
-        }
-        assert(status == AFATFS_OPERATION_SUCCESS && entry);
-        assert(!memcmp(entry->fileName, index ? "..         " : ".          ", 11));
-        uint32_t cluster = ((uint32_t)entry->firstClusterHigh << 16) | entry->firstClusterLow;
+        assert(!memcmp(entries[index].fileName, index ? "..         " : ".          ", 11));
+        uint32_t cluster = (uint32_t)entries[index].firstClusterHigh << 16 | entries[index].firstClusterLow;
         assert(cluster == (index ? expectedParent : info.firstCluster));
     }
-    afatfs_findLast(directory);
 }
 
 typedef struct lfnOpenResult_t {

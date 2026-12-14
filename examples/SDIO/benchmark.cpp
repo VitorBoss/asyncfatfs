@@ -473,26 +473,21 @@ static void runPass(bool writing)
 // Where the file landed: read speed can depend on its position on the card.
 static void printFileLayout()
 {
-    const exFatFileEntry_t *exEntry;
-    const exFatStreamEntry_t *stream;
-    if (afatfs_fGetExFatFileInfo(benchmarkFile, &exEntry, &stream) && stream) {
-        Serial.print(F("File layout: exFAT, firstCluster="));
-        Serial.print(stream->firstCluster);
-        Serial.print(F(", dataLength="));
-        Serial.print(static_cast<uint32_t>(stream->dataSize));
-        Serial.print(F(", contiguous="));
-        Serial.println((stream->flags & 2) ? 1 : 0);
-        return;
-    }
-    fatDirectoryEntry_t *entry = nullptr;
+    afatfsDirEntry_t entry;
     uint32_t started = millis();
-    while (!afatfs_fGetFileInfo(benchmarkFile, &entry)) {
+    afatfsOperationStatus_e status;
+    while ((status = afatfs_fGetFileInfo(benchmarkFile, &entry)) == AFATFS_OPERATION_IN_PROGRESS) {
         pollBenchmark(started);
     }
-    Serial.print(F("File layout: FAT, firstCluster="));
-    Serial.print((static_cast<uint32_t>(entry->firstClusterHigh) << 16) | entry->firstClusterLow);
+    if (status != AFATFS_OPERATION_SUCCESS) {
+        return;
+    }
+    Serial.print(F("File layout: firstCluster="));
+    Serial.print(entry.firstCluster);
     Serial.print(F(", size="));
-    Serial.println(entry->fileSize);
+    Serial.print(entry.fileSize);
+    Serial.print(F(", contiguous="));
+    Serial.println(entry.contiguous ? 1 : 0);
 }
 
 static void runBenchmark()

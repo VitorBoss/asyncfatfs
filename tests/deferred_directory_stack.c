@@ -19,7 +19,7 @@ int main(void)
     mount();
     afatfsFilePtr_t directory = &afatfs.currentDirectory;
     afatfsFinder_t finder;
-    fatDirectoryEntry_t *entry;
+    afatfsDirEntry_t *entry;
     afatfs_findFirst(directory, &finder);
     for (unsigned attempts = 0;; attempts++) {
         assert(attempts < 200000);

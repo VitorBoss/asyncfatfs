@@ -58,14 +58,14 @@ for retry rather than authorizing shutdown.
 | `fstat`, `stat` | Unified `afatfsFileInfo_t` for FAT and exFAT, independent of native entry layout. |
 | `opendir`, `readdir`, `closedir`, `rewinddir` | Caller-owned directory cursor; no permanently occupied file slot. |
 | `findfirst`, `findnext` | Unified enumeration filtered by case-insensitive ASCII `*` and `?`. The original camelCase raw iterators remain available. |
-| `rename` | Preserves data, attributes, timestamps and supported exFAT benign secondary entries; refuses overwrite. |
+| `rename` | Preserves data, attributes, timestamps and supported exFAT benign secondary entries; refuses overwrite. A rename that only changes letter case is accepted on FAT and exFAT. |
 | `unlink`, `rmdir` | Delete a file or an empty directory by name, reporting explicit errors. |
 | `chmod`, `utime` | Update supported attribute bits or modification time. Packed dates are `(date << 16) \| time`, using FAT date/time fields. |
 | `getfree` | Exact current free-cluster count by incremental FAT/bitmap scan, without an allocation map in RAM. |
-| `getlabel`, `setlabel` | Read serial/label or create/update/remove the root volume label. Empty string removes it. Label limit: 11 ASCII characters. |
+| `getlabel`, `setlabel` | Read serial/label or create/update/remove the root volume label. Empty string removes it. Label limit: 11 ASCII characters, stored in upper case on FAT and exFAT. |
 | `getcwd` | Reconstruct absolute current directory by incremental traversal. Depth is bounded by request scratch capacity; excessive depth reports UNSUPPORTED. |
 | `chdrive`, `setcp` | Validate supported drive 0 and ASCII code page 20127; other values report UNSUPPORTED. |
-| `expand` | Find a contiguous extent for an empty writable file. `allocate=false` sets an allocation hint without resizing; true allocates and publishes the requested size. Contents are undefined on FAT; exFAT VDL hides unwritten storage as zeros. |
+| `expand` | Find a contiguous extent for an empty writable file. `allocate=false` sets an allocation hint without resizing; true allocates and publishes the requested size. Filesystem-specific: on FAT `validSize` equals the size and the contents are whatever the clusters held (not zeroed, like FatFs `f_expand`); on exFAT `validSize` stays 0 and unwritten storage reads as zeros. |
 | `gets`, `puts`, `printf` | Asynchronous line input/text output. Gets includes the newline and terminates the buffer; transferred excludes the terminator. Printf requires a separate caller-provided formatting buffer and uses C `vsnprintf`. |
 | `forward` | Read through a consumer callback. Returning zero pauses, a short count retains the remainder, and a count greater than offered is an error. |
 | `rewind` | Seek to offset zero using the original asynchronous seek mechanism. |
@@ -81,7 +81,10 @@ of that directory, and pending enumeration participates in `afatfs_isIdle()`.
 `afatfsVolumeInfo_t`; `getlabel` fills label, serial and geometry. File info
 reports live logical size and exFAT valid length. `allocatedSize` inherits the
 original handle's cluster-rounded allocation estimate, not a full FAT-chain
-accounting scan for externally preallocated files.
+accounting scan for externally preallocated files; it is 0 for directories on
+both filesystems, like `size`. `contiguous` means known contiguous: it is set
+for exFAT `NoFatChain` objects and always 0 on FAT, which records no such flag
+(its chain is not scanned).
 
 ## Existing API corrections
 

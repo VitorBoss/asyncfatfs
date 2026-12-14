@@ -76,8 +76,8 @@ before releasing its attached LFN slots. Rename uses the existing asynchronous c
 The optional metadata journal is disabled by default for both exFAT and FAT32.
 Define `AFATFS_ENABLE_JOURNAL` to enable both together; LFN does not enable it implicitly.
 FAT16 and builds without this option retain ordering barriers without atomic multi-sector recovery.
-Existing 8.3 names and the raw `afatfs_findNext` interface remain supported;
-use `afatfs_readdir`/`afatfs_findnext` for assembled long names.
+Existing 8.3 names remain supported; `afatfs_findNext` and `afatfs_readdir`/`afatfs_findnext` both
+report assembled long names.
 
 `afatfs_fstat` may yield while reading a long name. Retain the same output object until it completes;
 the caller's output supplies the assembly buffer, avoiding another 256-byte buffer per handle. The
@@ -298,10 +298,13 @@ validates exfatprogs/FATtools images and independent filesystem checks. The sepa
 and read-only CHKDSK checks. Physical hardware and native macOS driver validation remain outside the
 current test coverage.
 
-`afatfs_findNext` returns raw 32-byte entries: on exFAT inspect the first byte for the native entry type.
-`afatfs_fGetFileInfo` is FAT-only. `afatfs_fGetExFatFileInfo(file, &primary, &stream)` returns pointers to
-the handle's cached native metadata, or NULL pointers for the root directory; it returns false if busy
-or if the mounted filesystem is not exFAT. These pointers remain owned by the library and must not be modified.
+`afatfs_findNext` returns the filesystem-neutral `afatfsDirEntry_t` on FAT and exFAT (see below).
+`afatfs_fGetFileInfo(file, &entry)` fills the same `afatfsDirEntry_t` for an open file or directory on
+both filesystems (it replaces the former FAT-only pointer form and `afatfs_fGetExFatFileInfo`). It returns
+`AFATFS_OPERATION_IN_PROGRESS` while the file or a cache read is busy: poll and call again with the same
+`entry`, since a long name is assembled across cache misses. Sizes, first cluster and `contiguous` are the
+live handle values; `validSize` is the exFAT ValidDataLength (equal to `fileSize` on FAT). A root
+directory is reported with the name `/`.
 
 #### Errors and retries
 
@@ -637,6 +640,28 @@ This operation (unlike `afatfs_mkdir`) does not queue; the CWD will not be chang
 As a special case, calling chdir with `NULL` as the dirHandle argument will change the CWD to the root
 directory of the filesystem. This operation always succeeds, but may put the filesystem into a busy state.
 
+`afatfsOperationStatus_e afatfs_chdirParent(afatfsChdirParent_t *state)`
+
+Changes the CWD to the parent of the current directory, the equivalent of `cd ..`; at the root the CWD stays the
+root. Zero an `afatfsChdirParent_t` (owned by the caller; no library RAM is used), then call the function with it,
+polling in between, while it returns `AFATFS_OPERATION_IN_PROGRESS`. `AFATFS_OPERATION_SUCCESS` means the parent
+is the CWD; the state has been reset and may be reused. Do not open files or change directory meanwhile, and keep
+one handle slot free: the parent is opened by name and closed again once entered.
+
+FAT16 and FAT32 read the `..` entries of the CWD and of its parent. exFAT stores no `..` entries, so the tree is
+searched from the root, at most `AFATFS_CHDIR_PARENT_DEPTH` (default 8, settable before including `asyncfatfs.h`)
+levels deep; this costs one read of every directory on the way. On `AFATFS_OPERATION_FAILURE`,
+`afatfs_getLastError()` gives `NOT_FOUND`, `UNSUPPORTED` (the CWD is deeper than the limit, or a name on the
+way is outside ASCII) or an I/O or filesystem error. A failed search leaves the CWD unchanged; a failure after
+the grandparent was entered leaves the CWD at the root.
+
+```c
+static afatfsChdirParent_t up; // zero-initialised
+while (afatfs_chdirParent(&up) == AFATFS_OPERATION_IN_PROGRESS) {
+    afatfs_poll();
+}
+```
+
 `void afatfs_findFirst(afatfsFilePtr_t directory, afatfsFinder_t *finder)`
 
 This function is used to begin a directory contents listing operation. As with chdir, the `directory` argument
@@ -645,24 +670,37 @@ argument is a pointer to an `afatfsFinder_t` object that the user application mu
 object and the `directory` file handle must be kept for the duration of the directory listing operation. Note
 that only one directory listing operation may be running on a given directory file handle at any given time.
 
-`afatfsOperationStatus_e afatfs_findNext(afatfsFilePtr_t directory, afatfsFinder_t *finder, fatDirectoryEntry_t **dirEntry)`
+`afatfsOperationStatus_e afatfs_findNext(afatfsFilePtr_t directory, afatfsFinder_t *finder, afatfsDirEntry_t **dirEntry)`
 
 This function is the iteration step for listing a directory. The `directory` and `finder` arguments must be
-the ones used in the `afatfs_findFirst` call. The user application must allocate a `fatDirectoryEntry_t *`
+the ones used in the `afatfs_findFirst` call. The user application must allocate an `afatfsDirEntry_t *`
 pointer and pass the pointer to this pointer to the `dirEntry` argument. Each call to findNext returns either
 one or zero directory entries. If the return value of `afatfs_findNext` is `AFATFS_OPERATION_IN_PROGRESS`,
 then no directory entry was returned because the disk is busy and the operation will need to be retried later.
-If the return value is `AFATFS_OPERATION_SUCCESS`, then the `dirEntry` pointer will either be a pointer to a
-valid directory entry object, or `NULL` if the operation has reached the end of the directory.
+If the return value is `AFATFS_OPERATION_SUCCESS`, then the `dirEntry` pointer will either point to
+`finder->entry`, valid until the next call, or be `NULL` if the operation has reached the end of the directory.
+`AFATFS_OPERATION_FAILURE` reports a corrupt or non-ASCII exFAT entry set (see `afatfs_getLastError()`).
+
+`afatfsDirEntry_t` is the same on FAT and exFAT. It holds `kind`, `attrib`, `firstCluster`, `fileSize`
+(0 for directories), `validSize` (exFAT ValidDataLength, equal to `fileSize` on FAT), `contiguous` (known
+contiguous: exFAT NoFatChain, always false on FAT), the packed FAT `created`/`modified` date-times and
+`accessedDate`, the 8.3 `fileName` and a readable `name`. Each file or directory is one result on both filesystems, with the same `name` that
+`afatfs_readdir` gives: the long name with `ASYNCFS_ENABLE_LFN` on FAT (its long-name slots are folded in)
+and always on exFAT (its stream and name entries are folded in), otherwise `name.ext` from the 8.3 entry.
+A FAT long name that is orphaned or not ASCII falls back to the 8.3 name, as in `afatfs_readdir`.
+On FAT `fileName` is the on-disk 8.3 name or alias; on exFAT it holds the 8.3 form when the name fits it,
+otherwise blanks. The finder is caller-owned and keeps a partly read long name or exFAT entry set across
+cache misses. `name` holds `AFATFS_DIR_ENTRY_NAME_SIZE` bytes: 256 when LFN or exFAT is built, otherwise 13.
 
 Directory entries are returned in the order they are found on the disk; alphabetical ordering is _not_
 guaranteed.
 
-In addition to real files and directories, a number of other entries may be returned:
-- The `.` and `..` directory entries (for self and parent directory, respectively)
-- The volume ID pseudo-entry (check the attributes field for the `FAT_FILE_ATTRIBUTE_VOLUME_ID` flag)
-- Empty/deleted directory entities (use `fat_isDirectoryEntryEmpty` to check)
-- The special terminator directory entry (use `fat_isDirectoryEntryTerminator` to check)
+The `.` and `..` entries of a FAT subdirectory are not reported, as exFAT has none. In addition to real
+files and directories (`AFATFS_DIR_ENTRY_FILE`), other kinds may be returned:
+- The volume label (`AFATFS_DIR_ENTRY_VOLUME_LABEL`, with the `FAT_FILE_ATTRIBUTE_VOLUME_ID` flag)
+- Empty/deleted entries (`AFATFS_DIR_ENTRY_EMPTY`)
+- exFAT metadata entries such as the allocation bitmap and up-case table (`AFATFS_DIR_ENTRY_OTHER`)
+- The special terminator directory entry (`AFATFS_DIR_ENTRY_TERMINATOR`)
 
 The user application may also want to check for the presence of the `FAT_FILE_ATTRIBUTE_SYSTEM` and/or
 `FAT_FILE_ATTRIBUTE_HIDDEN` flags and skip or ignore these files. For example, the `System Volume Information`

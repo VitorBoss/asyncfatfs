@@ -52,6 +52,7 @@
 #error "ASYNCFS_ENABLE_LBA64 requires a 64-bit storage backend and finder API; the current interfaces use uint32_t."
 #endif
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,6 +127,7 @@
 #define AFATFS_API_LINE_READ_POLL_BUDGET 64
 #define AFATFS_API_EXPAND_SCAN_POLL_BUDGET 128
 #define AFATFS_LFN_CREATE_POLL_BUDGET 32
+#define AFATFS_CHDIR_PARENT_POLL_BUDGET 64
 
 // Ages count logical cache accesses, not elapsed time. Keep the independent
 // directory-deferral and idle-reservation policies at their existing thresholds.
@@ -235,6 +237,8 @@
 #define ENABLE_AFATFS_DMA_CACHE 0
 #endif
 
+// A FAT name whose first byte is 0xE5 stores 0x05 there, since 0xE5 marks a deleted entry.
+#define AFATFS_FAT_DELETED_MARKER_ESCAPE 0x05
 #define MIN(firstValue, secondValue) ((firstValue) < (secondValue) ? (firstValue) : (secondValue))
 #define MAX(firstValue, secondValue) ((firstValue) > (secondValue) ? (firstValue) : (secondValue))
 
@@ -654,7 +658,7 @@ typedef struct afatfsFile_t {
     // The position of our directory entry on the disk (so we can update it without consulting a parent directory file)
     afatfsDirEntryPointer_t directoryEntryPos;
 #ifdef ASYNCFS_ENABLE_LFN
-    afatfsFileInfo_t *lfnOutput;
+    const void *lfnOutput; // Caller object whose name is being assembled; NULL when idle.
     uint32_t lfnCluster;
     uint32_t lfnOffset;
 #endif
@@ -820,7 +824,7 @@ typedef struct afatfsExfatMount_t {
             uint32_t checksum;
         } boot;
         struct {
-            afatfsFinder_t finder;
+            afatfsDirEntryPointer_t finder;
             uint32_t entriesRead;
         } directory;
         struct {
@@ -1076,9 +1080,7 @@ static void afatfs_lfnConsume(afatfsLongNameState_t *state, const uint8_t *entry
 static bool afatfs_lfnAttached(const afatfsLongNameState_t *state, const uint8_t *entry);
 static bool afatfs_lfnShortName(const char *name, uint8_t *output);
 static void afatfs_lfnAlias(afatfsCreateFile_t *state);
-#if ASYNCFS_ENABLE_FATFS_API
-static afatfsOperationStatus_e afatfs_lfnFileName(afatfsFilePtr_t file, afatfsFileInfo_t *info);
-#endif
+static afatfsOperationStatus_e afatfs_lfnFileName(afatfsFilePtr_t file, const void *owner, char *name);
 static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file);
 static AFATFS_INLINE bool afatfs_lfnFileHasPendingWork(afatfsFilePtr_t file);
 static AFATFS_INLINE bool afatfs_lfnDeletionPending(
@@ -6100,7 +6102,7 @@ bool afatfs_fGetSize(afatfsFilePtr_t file, uint32_t *size)
  * @return True when entry is available (including NULL for the root directory); false for exFAT or while the file
  * or cache read is busy.
  */
-bool afatfs_fGetFileInfo(afatfsFilePtr_t file, fatDirectoryEntry_t **entry)
+static bool afatfs_fGetFileInfoRaw(afatfsFilePtr_t file, fatDirectoryEntry_t **entry)
 {
     if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
         return false;
@@ -6151,8 +6153,8 @@ bool afatfs_fGetFileInfo(afatfsFilePtr_t file, fatDirectoryEntry_t **entry)
  * @return AFATFS_OPERATION_SUCCESS when this step completes, AFATFS_OPERATION_IN_PROGRESS while work is pending,
  * or AFATFS_OPERATION_FAILURE on error.
  */
-afatfsOperationStatus_e afatfs_findNext(
-    afatfsFilePtr_t directory, afatfsFinder_t *finder, fatDirectoryEntry_t **dirEntry)
+static afatfsOperationStatus_e afatfs_findNextRaw(
+    afatfsFilePtr_t directory, afatfsDirEntryPointer_t *finder, fatDirectoryEntry_t **dirEntry)
 {
     uint8_t *sector;
 
@@ -6217,10 +6219,799 @@ static void afatfs_findLastCWD(afatfsFile_t *directory)
  * @param directory Native directory handle used for enumeration or entry allocation.
  * @param finder Native directory traversal workspace.
  */
-void afatfs_findFirst(afatfsFilePtr_t directory, afatfsFinder_t *finder)
+static void afatfs_findFirstRaw(afatfsFilePtr_t directory, afatfsDirEntryPointer_t *finder)
 {
     afatfs_fileRewind(directory);
     finder->entryIndex = -1;
+}
+
+/**
+ * @brief Start a filesystem-neutral directory listing at the first entry of a directory.
+ *
+ * @details The listing reports the same entry kinds and fields on FAT and exFAT; see afatfs_findNext().
+ * @param directory Directory handle to list; it must stay open until afatfs_findLast().
+ * @param finder Caller-owned listing state.
+ */
+void afatfs_findFirst(afatfsFilePtr_t directory, afatfsFinder_t *finder)
+{
+    afatfs_findFirstRaw(directory, &finder->position);
+    finder->remaining = 0;
+    finder->entryIndex = 0;
+#ifdef ASYNCFS_ENABLE_LFN
+    memset(&finder->longName, 0, sizeof(finder->longName));
+#endif
+}
+
+/**
+ * @brief Render a FAT 8.3 on-disk name as "name.ext", applying the case flags readdir also honours.
+ * @param shortName Eleven-byte space-padded FAT name.
+ * @param caseFlags Directory entry ntReserved byte: 0x08 lower-case base, 0x10 lower-case extension.
+ * @param name Destination with room for at least 13 bytes.
+ */
+static void afatfs_findRenderShortName(const char *shortName, uint8_t caseFlags, char *name)
+{
+    unsigned length = 0;
+    for (unsigned index = 0; index < FAT_SHORT_NAME_BASE_LENGTH && shortName[index] != ' '; index++) {
+        uint8_t character = (uint8_t)shortName[index];
+        if ((caseFlags & 0x08) && character >= 'A' && character <= 'Z') {
+            character = (uint8_t)(character + ('a' - 'A'));
+        }
+        name[length++] = (char)character;
+    }
+    if (length && (uint8_t)name[0] == AFATFS_FAT_DELETED_MARKER_ESCAPE) {
+        name[0] = (char)FAT_DELETED_FILE_MARKER;
+    }
+    if (shortName[FAT_SHORT_NAME_BASE_LENGTH] != ' ') {
+        name[length++] = '.';
+        for (unsigned index = FAT_SHORT_NAME_BASE_LENGTH; index < FAT_FILENAME_LENGTH && shortName[index] != ' ';
+             index++) {
+            uint8_t character = (uint8_t)shortName[index];
+            if ((caseFlags & 0x10) && character >= 'A' && character <= 'Z') {
+                character = (uint8_t)(character + ('a' - 'A'));
+            }
+            name[length++] = (char)character;
+        }
+    }
+    name[length] = '\0';
+}
+
+/**
+ * @brief Consume one FAT 32-byte entry of a listing.
+ *
+ * @details Long-name slots are folded into the short entry that follows them, and the "." and ".." entries
+ * are skipped, so FAT lists exactly what exFAT lists for the same directory.
+ * @param finder Listing state; a partly read long name survives cache misses here.
+ * @param raw Cached FAT directory entry.
+ * @return AFATFS_OPERATION_SUCCESS when finder->entry is complete, AFATFS_OPERATION_IN_PROGRESS when the entry
+ * produced no result and the listing must continue.
+ */
+static afatfsOperationStatus_e afatfs_findDecodeFat(afatfsFinder_t *finder, fatDirectoryEntry_t *raw)
+{
+    afatfsDirEntry_t *entry = &finder->entry;
+    bool longName = false;
+    if (!fat_isDirectoryEntryTerminator(raw) && !fat_isDirectoryEntryEmpty(raw) && fat_isLfnEntry(raw)) {
+#ifdef ASYNCFS_ENABLE_LFN
+        afatfs_lfnConsume(&finder->longName, (const uint8_t *)raw, NULL, entry->name);
+#endif
+        return AFATFS_OPERATION_IN_PROGRESS;
+    }
+#ifdef ASYNCFS_ENABLE_LFN
+    // Like readdir, a name that is orphaned, mismatched or not ASCII falls back to the 8.3 name.
+    longName = afatfs_lfnAttached(&finder->longName, (const uint8_t *)raw) && finder->longName.ascii;
+    memset(&finder->longName, 0, sizeof(finder->longName));
+#endif
+    if (!memcmp(raw->fileName, ".          ", FAT_FILENAME_LENGTH) ||
+        !memcmp(raw->fileName, "..         ", FAT_FILENAME_LENGTH)) {
+        return AFATFS_OPERATION_IN_PROGRESS;
+    }
+    entry->firstCluster = ((uint32_t)raw->firstClusterHigh << 16) | raw->firstClusterLow;
+    entry->fileSize = raw->fileSize;
+    entry->contiguous = false;
+    entry->created = ((uint32_t)raw->creationDate << 16) | raw->creationTime;
+    entry->modified = ((uint32_t)raw->lastWriteDate << 16) | raw->lastWriteTime;
+    entry->accessedDate = raw->lastAccessDate;
+    entry->attrib = raw->attrib;
+    memcpy(entry->fileName, raw->fileName, FAT_FILENAME_LENGTH);
+    if (fat_isDirectoryEntryTerminator(raw)) {
+        entry->name[0] = '\0';
+        entry->kind = AFATFS_DIR_ENTRY_TERMINATOR;
+    } else if (fat_isDirectoryEntryEmpty(raw)) {
+        entry->name[0] = '\0';
+        entry->kind = AFATFS_DIR_ENTRY_EMPTY;
+    } else if (fat_isVolumeLabel(raw)) {
+        unsigned length = FAT_FILENAME_LENGTH;
+        while (length && raw->fileName[length - 1] == ' ') {
+            length--;
+        }
+        memcpy(entry->name, raw->fileName, length);
+        entry->name[length] = '\0';
+        entry->kind = AFATFS_DIR_ENTRY_VOLUME_LABEL;
+    } else {
+        if (!longName) {
+            afatfs_findRenderShortName(raw->fileName, raw->ntReserved, entry->name);
+        }
+        if (entry->attrib & FAT_FILE_ATTRIBUTE_DIRECTORY) {
+            entry->fileSize = 0;
+        }
+        entry->kind = AFATFS_DIR_ENTRY_FILE;
+    }
+    entry->validSize = entry->fileSize;
+    return AFATFS_OPERATION_SUCCESS;
+}
+
+#ifdef ASYNCFS_ENABLE_EXFAT
+/**
+ * @brief Store the FAT 8.3 form of an exFAT name when the name fits it, otherwise a blank name.
+ * @param name NUL-terminated exFAT name.
+ * @param shortName Eleven-byte destination.
+ */
+static void afatfs_findShortForm(const char *name, char *shortName)
+{
+    unsigned base = 0;
+    unsigned extension = 0;
+    bool dot = false;
+    bool valid = true;
+    memset(shortName, ' ', FAT_FILENAME_LENGTH);
+    for (const char *cursor = name; *cursor && valid; cursor++) {
+        uint8_t character = (uint8_t)*cursor;
+        if (character == '.') {
+            valid = !dot && base;
+            dot = true;
+        } else if (character <= AFATFS_ASCII_FIRST_PRINTABLE || strchr("\"*+,/:;<=>?[\\]|", character)) {
+            valid = false;
+        } else if (!dot && base < FAT_SHORT_NAME_BASE_LENGTH) {
+            shortName[base++] = (char)afatfs.upcaseAscii[character];
+        } else if (dot && extension < FAT_SHORT_NAME_EXTENSION_LENGTH) {
+            shortName[FAT_SHORT_NAME_BASE_LENGTH + extension++] = (char)afatfs.upcaseAscii[character];
+        } else {
+            valid = false;
+        }
+    }
+    // The public names are ASCII, so no name needs the 0xE5 escape.
+    if (!valid || !base || (dot && !extension)) {
+        memset(shortName, ' ', FAT_FILENAME_LENGTH);
+    }
+}
+
+/**
+ * @brief Copy the name of an open exFAT object from its name entries.
+ *
+ * @details Name entries are not kept in RAM: they are read through the cache, restarting after a miss.
+ * @param file Open handle whose entry set position is recorded.
+ * @param name Destination with room for FAT_LONG_FILENAME_LENGTH bytes; NUL-terminated on success.
+ * @return AFATFS_OPERATION_SUCCESS, AFATFS_OPERATION_IN_PROGRESS on a cache miss, or AFATFS_OPERATION_FAILURE
+ * (AFATFS_ERROR_UNSUPPORTED) for a name outside ASCII.
+ */
+static afatfsOperationStatus_e afatfs_exfatFileName(afatfsFilePtr_t file, char *name)
+{
+    const exFatStreamEntry_t *stream = (const exFatStreamEntry_t *)(file->exfatEntries + FAT_DIRECTORY_ENTRY_SIZE);
+    for (unsigned n = 0; n < stream->nameLength; n++) {
+        uint8_t *sector;
+        afatfsDirEntryPointer_t position = afatfs_exfatGetPosition(file, 2 + n / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY);
+        afatfsOperationStatus_e status =
+            afatfs_cacheSector(position.sectorNumberPhysical, &sector, AFATFS_CACHE_READ | AFATFS_CACHE_METADATA, 0);
+        if (status != AFATFS_OPERATION_SUCCESS) {
+            return status;
+        }
+        const uint8_t *buffer =
+            sector + position.entryIndex * FAT_DIRECTORY_ENTRY_SIZE + 2 + n % AFATFS_EXFAT_NAME_UNITS_PER_ENTRY * 2;
+        if (buffer[1] || buffer[0] >= AFATFS_ASCII_CODEPOINT_COUNT) {
+            if (afatfs_mediaSessionActive()) {
+                afatfs.lastError = AFATFS_ERROR_UNSUPPORTED;
+            }
+            return AFATFS_OPERATION_FAILURE;
+        }
+        name[n] = (char)buffer[0];
+    }
+    name[stream->nameLength] = '\0';
+    return AFATFS_OPERATION_SUCCESS;
+}
+
+/**
+ * @brief Consume one exFAT 32-byte entry of a listing.
+ * @param finder Listing state; a partially read entry set survives cache misses here.
+ * @param raw Cached exFAT directory entry.
+ * @return AFATFS_OPERATION_SUCCESS when finder->entry is complete, AFATFS_OPERATION_IN_PROGRESS when the
+ * entry set needs more entries, or AFATFS_OPERATION_FAILURE for a corrupt or unsupported entry set.
+ */
+static afatfsOperationStatus_e afatfs_findDecodeExFat(afatfsFinder_t *finder, const uint8_t *raw)
+{
+    afatfsDirEntry_t *entry = &finder->entry;
+    if (!finder->remaining) {
+        memset(entry, 0, offsetof(afatfsDirEntry_t, name) + 1);
+        memset(entry->fileName, ' ', FAT_FILENAME_LENGTH);
+        if (raw[0] == 0) {
+            entry->kind = AFATFS_DIR_ENTRY_TERMINATOR;
+            return AFATFS_OPERATION_SUCCESS;
+        }
+        if (!(raw[0] & EXFAT_DIR_MASK)) {
+            entry->kind = AFATFS_DIR_ENTRY_EMPTY;
+            return AFATFS_OPERATION_SUCCESS;
+        }
+        if (raw[0] == EXFAT_DIR_VLABEL) {
+            unsigned length = MIN(raw[1], FAT_VOLUME_LABEL_LENGTH);
+            for (unsigned index = 0; index < length; index++) {
+                const uint8_t *unit = raw + 2 + index * 2;
+                entry->name[index] = unit[1] || unit[0] >= AFATFS_ASCII_CODEPOINT_COUNT ? '?' : (char)unit[0];
+            }
+            entry->name[length] = '\0';
+            entry->attrib = FAT_FILE_ATTRIBUTE_VOLUME_ID;
+            entry->kind = AFATFS_DIR_ENTRY_VOLUME_LABEL;
+            return AFATFS_OPERATION_SUCCESS;
+        }
+        if (raw[0] != EXFAT_DIR_FILEDIR) {
+            entry->kind = AFATFS_DIR_ENTRY_OTHER;
+            return AFATFS_OPERATION_SUCCESS;
+        }
+        if (raw[1] < AFATFS_EXFAT_MIN_FILE_ENTRIES - 1) {
+            afatfs.lastError = AFATFS_ERROR_BAD_FILESYSTEM_HEADER;
+            return AFATFS_OPERATION_FAILURE;
+        }
+        const exFatFileEntry_t *primary = (const exFatFileEntry_t *)raw;
+        entry->attrib = (uint8_t)primary->fileAttirb;
+        entry->created = ((uint32_t)primary->creationDate << 16) | primary->creationTime;
+        entry->modified = ((uint32_t)primary->lastWriteDate << 16) | primary->lastWriteTime;
+        entry->accessedDate = primary->lastAccessDate;
+        entry->kind = AFATFS_DIR_ENTRY_FILE;
+        finder->expectedChecksum = primary->checksum;
+        finder->checksum = 0;
+        finder->remaining = (uint8_t)(raw[1] + 1);
+        finder->entryIndex = 0;
+        finder->nameLength = 0;
+    }
+    finder->checksum = afatfs_exfatChecksumEntry(finder->checksum, raw, finder->entryIndex == 0);
+    if (finder->entryIndex == 1) {
+        const exFatStreamEntry_t *stream = (const exFatStreamEntry_t *)raw;
+        if (raw[0] != EXFAT_DIR_STREAM || !stream->nameLength || stream->dataSize > UINT32_MAX) {
+            finder->remaining = 0;
+            afatfs.lastError = AFATFS_ERROR_BAD_FILESYSTEM_HEADER;
+            return AFATFS_OPERATION_FAILURE;
+        }
+        finder->nameLength = stream->nameLength;
+        finder->nameHash = stream->nameHash;
+        finder->dataSize = (uint32_t)stream->dataSize;
+        entry->firstCluster = stream->firstCluster;
+        // Like FAT, a directory reports no file size.
+        entry->fileSize = (entry->attrib & FAT_FILE_ATTRIBUTE_DIRECTORY) ? 0 : (uint32_t)stream->dataSize;
+        entry->validSize = MIN(entry->fileSize, (uint32_t)MIN(stream->fileSize, UINT32_MAX));
+        entry->contiguous = (stream->flags & 2) != 0;
+    } else if (finder->entryIndex >= 2 && raw[0] == EXFAT_DIR_FILENAME) {
+        unsigned written = (finder->entryIndex - 2U) * AFATFS_EXFAT_NAME_UNITS_PER_ENTRY;
+        for (unsigned index = 0; index < AFATFS_EXFAT_NAME_UNITS_PER_ENTRY && written < finder->nameLength;
+             index++) {
+            const uint8_t *unit = raw + 2 + index * 2;
+            if (unit[1] || !unit[0] || unit[0] >= AFATFS_ASCII_CODEPOINT_COUNT) {
+                finder->remaining = 0;
+                afatfs.lastError = AFATFS_ERROR_UNSUPPORTED;
+                return AFATFS_OPERATION_FAILURE;
+            }
+            entry->name[written++] = (char)unit[0];
+        }
+    }
+    finder->entryIndex++;
+    if (--finder->remaining) {
+        return AFATFS_OPERATION_IN_PROGRESS;
+    }
+    unsigned nameEntries = (finder->nameLength + AFATFS_EXFAT_NAME_UNITS_PER_ENTRY - 1U) /
+        AFATFS_EXFAT_NAME_UNITS_PER_ENTRY;
+    if (finder->checksum != finder->expectedChecksum || finder->entryIndex < 2 + nameEntries) {
+        afatfs.lastError = AFATFS_ERROR_BAD_FILESYSTEM_HEADER;
+        return AFATFS_OPERATION_FAILURE;
+    }
+    entry->name[finder->nameLength] = '\0';
+    uint16_t hash = 0;
+    for (unsigned index = 0; index < finder->nameLength; index++) {
+        uint16_t upper = afatfs.upcaseAscii[(uint8_t)entry->name[index]];
+        hash = (uint16_t)(((hash >> 1) | ((uint32_t)hash << 15)) + (upper & 0xFF));
+        hash = (uint16_t)(((hash >> 1) | ((uint32_t)hash << 15)) + (upper >> 8));
+    }
+    if (hash != finder->nameHash) {
+        afatfs.lastError = AFATFS_ERROR_BAD_FILESYSTEM_HEADER;
+        return AFATFS_OPERATION_FAILURE;
+    }
+    afatfs_findShortForm(entry->name, entry->fileName);
+    return AFATFS_OPERATION_SUCCESS;
+}
+#endif
+
+/**
+ * @brief Return the next entry of a directory listing in the filesystem-neutral form.
+ *
+ * @details Both filesystems report each file or directory once with its whole name (FAT long-name slots and
+ * exFAT secondary entries are folded in; FAT "." and ".." are skipped), each empty entry, the volume label and,
+ * on exFAT, each metadata entry. Both report the terminator entry, then NULL past the allocated end.
+ * @param directory Directory handle passed to afatfs_findFirst().
+ * @param finder Listing state passed to afatfs_findFirst().
+ * @param dirEntry Receives &finder->entry, valid until the next call, or NULL at the end of the directory.
+ * @return AFATFS_OPERATION_SUCCESS when *dirEntry is set, AFATFS_OPERATION_IN_PROGRESS while the disk is busy
+ * (call again), or AFATFS_OPERATION_FAILURE for a corrupt or unsupported exFAT entry set.
+ */
+afatfsOperationStatus_e afatfs_findNext(afatfsFilePtr_t directory, afatfsFinder_t *finder, afatfsDirEntry_t **dirEntry)
+{
+    for (;;) {
+        fatDirectoryEntry_t *raw;
+        afatfsOperationStatus_e status = afatfs_findNextRaw(directory, &finder->position, &raw);
+        if (status != AFATFS_OPERATION_SUCCESS) {
+            return status;
+        }
+        if (!raw) {
+            if (finder->remaining) {
+                finder->remaining = 0;
+                afatfs.lastError = AFATFS_ERROR_BAD_FILESYSTEM_HEADER;
+                return AFATFS_OPERATION_FAILURE;
+            }
+            *dirEntry = NULL;
+            return AFATFS_OPERATION_SUCCESS;
+        }
+#ifdef ASYNCFS_ENABLE_EXFAT
+        if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
+            status = afatfs_findDecodeExFat(finder, (const uint8_t *)raw);
+            if (status == AFATFS_OPERATION_IN_PROGRESS) {
+                continue;
+            }
+            *dirEntry = status == AFATFS_OPERATION_SUCCESS ? &finder->entry : NULL;
+            return status;
+        }
+#endif
+        if (afatfs_findDecodeFat(finder, raw) == AFATFS_OPERATION_SUCCESS) {
+            *dirEntry = &finder->entry;
+            return AFATFS_OPERATION_SUCCESS;
+        }
+    }
+}
+
+/**
+ * @brief Describe an open file or directory in the filesystem-neutral form used by afatfs_findNext().
+ *
+ * @details Sizes, first cluster and contiguity come from the live handle; dates, attributes and names from its
+ * directory entry. The name is the long name with LFN on FAT and always on exFAT, otherwise "name.ext"; a
+ * root directory is reported as "/". Keep the same entry while the call returns IN_PROGRESS.
+ * @param file Open file or directory handle.
+ * @param entry Caller-owned destination; its kind is AFATFS_DIR_ENTRY_FILE on success.
+ * @return AFATFS_OPERATION_SUCCESS when entry is filled, AFATFS_OPERATION_IN_PROGRESS while the file or a cache
+ * read is busy, or AFATFS_OPERATION_FAILURE for an invalid handle or an unreadable name (see
+ * afatfs_getLastError()).
+ */
+afatfsOperationStatus_e afatfs_fGetFileInfo(afatfsFilePtr_t file, afatfsDirEntry_t *entry)
+{
+    if (!file || file->type == AFATFS_FILE_TYPE_NONE || !entry) {
+        if (afatfs_mediaSessionActive()) {
+            afatfs.lastError = AFATFS_ERROR_INVALID_OBJECT;
+        }
+        return AFATFS_OPERATION_FAILURE;
+    }
+    if (afatfs_fileIsBusy(file)) {
+        return AFATFS_OPERATION_IN_PROGRESS;
+    }
+    afatfs_fileUpdateFilesize(file);
+    if (!file->directoryEntryPos.sectorNumberPhysical) {
+        // Root directories don't have a directory entry.
+        memset(entry, 0, offsetof(afatfsDirEntry_t, name));
+        memset(entry->fileName, ' ', FAT_FILENAME_LENGTH);
+        strcpy(entry->name, "/");
+        entry->firstCluster = file->firstCluster;
+        entry->attrib = FAT_FILE_ATTRIBUTE_DIRECTORY;
+        entry->kind = AFATFS_DIR_ENTRY_FILE;
+        return AFATFS_OPERATION_SUCCESS;
+    }
+    afatfsOperationStatus_e status = AFATFS_OPERATION_SUCCESS;
+#ifdef ASYNCFS_ENABLE_EXFAT
+    if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
+        if (!file->exfatEntryCount) {
+            afatfs.lastError = AFATFS_ERROR_BAD_FILESYSTEM_HEADER;
+            return AFATFS_OPERATION_FAILURE;
+        }
+        const exFatFileEntry_t *primary = (const exFatFileEntry_t *)file->exfatEntries;
+        status = afatfs_exfatFileName(file, entry->name);
+        if (status != AFATFS_OPERATION_SUCCESS) {
+            return status;
+        }
+        entry->attrib = (uint8_t)primary->fileAttirb;
+        entry->created = ((uint32_t)primary->creationDate << 16) | primary->creationTime;
+        entry->modified = ((uint32_t)primary->lastWriteDate << 16) | primary->lastWriteTime;
+        entry->accessedDate = primary->lastAccessDate;
+        afatfs_findShortForm(entry->name, entry->fileName);
+        entry->contiguous = file->exfatNoFatChain;
+    } else
+#endif
+    {
+        // The short entry comes first: a long name then resumes across cache misses without rereading it.
+#ifdef ASYNCFS_ENABLE_LFN
+        if (file->lfnOutput != entry)
+#endif
+        {
+            fatDirectoryEntry_t *raw;
+            if (!afatfs_fGetFileInfoRaw(file, &raw)) {
+                return AFATFS_OPERATION_IN_PROGRESS;
+            }
+            entry->attrib = raw->attrib;
+            entry->created = ((uint32_t)raw->creationDate << 16) | raw->creationTime;
+            entry->modified = ((uint32_t)raw->lastWriteDate << 16) | raw->lastWriteTime;
+            entry->accessedDate = raw->lastAccessDate;
+            memcpy(entry->fileName, raw->fileName, FAT_FILENAME_LENGTH);
+            afatfs_findRenderShortName(raw->fileName, raw->ntReserved, entry->name);
+        }
+#ifdef ASYNCFS_ENABLE_LFN
+        if (file->lfnEntryCount && file->lfnAscii) {
+            status = afatfs_lfnFileName(file, entry, entry->name);
+            if (status == AFATFS_OPERATION_FAILURE) {
+                file->lfnOutput = NULL;
+                file->lfnProgress = 0;
+                afatfs.lastError = AFATFS_ERROR_BAD_FILESYSTEM_HEADER;
+            }
+            if (status != AFATFS_OPERATION_SUCCESS) {
+                return status;
+            }
+        }
+#endif
+        entry->contiguous = false;
+    }
+    entry->kind = AFATFS_DIR_ENTRY_FILE;
+    entry->firstCluster = file->firstCluster;
+    entry->fileSize = file->type == AFATFS_FILE_TYPE_NORMAL ? file->logicalSize : 0;
+    entry->validSize = entry->fileSize;
+#ifdef ASYNCFS_ENABLE_EXFAT
+    if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
+        entry->validSize = MIN(entry->fileSize, file->validDataLength);
+    }
+#endif
+    return AFATFS_OPERATION_SUCCESS;
+}
+
+/**
+ * @brief Read the next raw 32-byte entry of a directory described by a cursor, without a file handle.
+ *
+ * @details Follows the FAT chain, a contiguous exFAT NoFatChain extent or the FAT16 root region.
+ * @param cursor Directory position, advanced by one entry on success.
+ * @param entry Receives a borrowed cache pointer, or NULL past the directory's end; consume it before another
+ * cache operation can evict the sector.
+ * @param position Receives the physical position of the returned entry.
+ * @return AFATFS_OPERATION_SUCCESS when *entry is set, AFATFS_OPERATION_IN_PROGRESS on a cache miss, or
+ * AFATFS_OPERATION_FAILURE for a chain outside the volume.
+ */
+static afatfsOperationStatus_e afatfs_cursorEntry(
+    afatfsDirectoryCursor_t *cursor, uint8_t **entry, afatfsDirEntryPointer_t *position)
+{
+    if (cursor->ended) {
+        *entry = NULL;
+        return AFATFS_OPERATION_SUCCESS;
+    }
+    uint32_t sectorOffset = cursor->offset / 16;
+    uint32_t sector;
+    if (cursor->root16) {
+        if (sectorOffset >= afatfs.rootDirectorySectors) {
+            cursor->ended = true;
+            *entry = NULL;
+            return AFATFS_OPERATION_SUCCESS;
+        }
+        sector = afatfs.clusterStartSector - afatfs.rootDirectorySectors + sectorOffset;
+    } else {
+        uint32_t wanted = sectorOffset / afatfs.sectorsPerCluster;
+        if (wanted >= afatfs.numClusters) {
+            afatfs.lastError = AFATFS_ERROR_BAD_FILESYSTEM_HEADER;
+            return AFATFS_OPERATION_FAILURE;
+        }
+        while (cursor->clusterIndex < wanted) {
+            uint32_t next;
+            if (cursor->contiguous) {
+                next = cursor->clusterIndex + 1 >= cursor->clusters ? 0xFFFFFFFF : cursor->cluster + 1;
+            } else {
+                afatfsOperationStatus_e status = afatfs_FATGetNextCluster(0, cursor->cluster, &next);
+                if (status != AFATFS_OPERATION_SUCCESS) {
+                    return status;
+                }
+            }
+            if (afatfs_FATIsEndOfChainMarker(next)) {
+                cursor->ended = true;
+                *entry = NULL;
+                return AFATFS_OPERATION_SUCCESS;
+            }
+            cursor->cluster = next;
+            cursor->clusterIndex++;
+        }
+        if (cursor->cluster < 2 || cursor->cluster - 2 >= afatfs.numClusters) {
+            afatfs.lastError = AFATFS_ERROR_BAD_FILESYSTEM_HEADER;
+            return AFATFS_OPERATION_FAILURE;
+        }
+        sector = afatfs_fileClusterToPhysical(cursor->cluster, sectorOffset % afatfs.sectorsPerCluster);
+    }
+    uint8_t *buffer;
+    afatfsOperationStatus_e status = afatfs_cacheSector(sector, &buffer, AFATFS_CACHE_READ, 0);
+    if (status != AFATFS_OPERATION_SUCCESS) {
+        return status;
+    }
+    position->sectorNumberPhysical = sector;
+    position->entryIndex = (int16_t)(cursor->offset % 16);
+    *entry = buffer + position->entryIndex * 32;
+    cursor->offset++;
+    return AFATFS_OPERATION_SUCCESS;
+}
+
+/**
+ * @brief Point a cursor at the first entry of a directory.
+ * @param cursor Destination cursor.
+ * @param firstCluster First cluster of the directory; ignored for the FAT16 root region.
+ * @param contiguous True for an exFAT NoFatChain directory, which clusters bounds.
+ * @param clusters Allocated clusters of a contiguous directory.
+ */
+static void afatfs_cursorInit(afatfsDirectoryCursor_t *cursor, uint32_t firstCluster, bool contiguous, uint32_t clusters)
+{
+    memset(cursor, 0, sizeof(*cursor));
+    bool root = !firstCluster || firstCluster == afatfs.rootDirectoryCluster;
+    cursor->root16 = root && afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_FAT16;
+    cursor->firstCluster = root ? afatfs.rootDirectoryCluster : firstCluster;
+    cursor->cluster = cursor->firstCluster;
+    cursor->contiguous = contiguous;
+    cursor->clusters = clusters;
+}
+
+/**
+ * @brief Record the parent directory handle opened by afatfs_chdirParent().
+ * @param file Opened parent directory, or NULL on failure.
+ * @param user The caller-owned afatfsChdirParent_t.
+ */
+static void afatfs_chdirParentOpened(afatfsFilePtr_t file, void *user)
+{
+    afatfsChdirParent_t *state = (afatfsChdirParent_t *)user;
+    state->opened = file;
+    state->openDone = true;
+}
+
+typedef enum {
+    AFATFS_CHDIR_PARENT_START,
+    AFATFS_CHDIR_PARENT_FAT_DOTDOT, // FAT: read ".." of the working directory, then of its parent.
+    AFATFS_CHDIR_PARENT_SCAN,       // Find the entry whose first cluster is the target.
+    AFATFS_CHDIR_PARENT_NAME,       // exFAT: reread the parent's entry set for its name.
+    AFATFS_CHDIR_PARENT_OPEN,       // Open the parent by name inside the grandparent.
+    AFATFS_CHDIR_PARENT_WAIT,
+    AFATFS_CHDIR_PARENT_ENTER,
+    AFATFS_CHDIR_PARENT_ROOT,
+} afatfsChdirParentPhase_e;
+
+/**
+ * @brief End afatfs_chdirParent() and reset its state for reuse.
+ * @param state Caller-owned state.
+ * @param error AFATFS_ERROR_NONE for success, otherwise the error to report.
+ * @return AFATFS_OPERATION_SUCCESS or AFATFS_OPERATION_FAILURE.
+ */
+static afatfsOperationStatus_e afatfs_chdirParentEnd(afatfsChdirParent_t *state, afatfsError_e error)
+{
+    memset(state, 0, sizeof(*state));
+    if (error == AFATFS_ERROR_NONE) {
+        return AFATFS_OPERATION_SUCCESS;
+    }
+    if (afatfs_mediaSessionActive()) {
+        afatfs.lastError = error;
+    }
+    return AFATFS_OPERATION_FAILURE;
+}
+
+/**
+ * @brief Make the parent of the working directory the working directory.
+ *
+ * @details FAT reads the ".." entries of the working directory and of its parent, then finds the parent's entry
+ * in the grandparent. exFAT has no ".." entries, so the tree is searched from the root, at most
+ * AFATFS_CHDIR_PARENT_DEPTH levels deep. The parent is then opened by name inside the grandparent, which
+ * becomes the working directory while that open runs, and entered like afatfs_chdir(). At the root the
+ * working directory stays the root. Do not open files or change directory while this is in progress.
+ * @param state Caller-owned state, zeroed before the first call; keep it until SUCCESS or FAILURE.
+ * @return AFATFS_OPERATION_SUCCESS when the parent is the working directory, AFATFS_OPERATION_IN_PROGRESS
+ * while work is pending (poll and call again), or AFATFS_OPERATION_FAILURE: NOT_FOUND, UNSUPPORTED (deeper
+ * than AFATFS_CHDIR_PARENT_DEPTH or a name outside ASCII) or an I/O or filesystem error, after which the
+ * working directory is the root if the grandparent had been entered.
+ */
+afatfsOperationStatus_e afatfs_chdirParent(afatfsChdirParent_t *state)
+{
+    if (!state) {
+        return AFATFS_OPERATION_FAILURE;
+    }
+    if (!afatfs_mediaSessionActive() || afatfs.fileSystemState != AFATFS_FILESYSTEM_STATE_READY) {
+        return afatfs_chdirParentEnd(state, AFATFS_ERROR_INVALID_OBJECT);
+    }
+    afatfsFilePtr_t cwd = &afatfs.currentDirectory;
+    if (state->phase == AFATFS_CHDIR_PARENT_START) {
+        if (cwd->type == AFATFS_FILE_TYPE_FAT16_ROOT_DIRECTORY || cwd->firstCluster == afatfs.rootDirectoryCluster ||
+            !cwd->directoryEntryPos.sectorNumberPhysical) {
+            return afatfs_chdirParentEnd(state, AFATFS_ERROR_NONE);
+        }
+        state->target = cwd->firstCluster;
+#ifdef ASYNCFS_ENABLE_EXFAT
+        if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
+            afatfs_cursorInit(&state->cursor, 0, false, 0);
+            state->phase = AFATFS_CHDIR_PARENT_SCAN;
+        } else
+#endif
+        {
+            afatfs_cursorInit(&state->cursor, cwd->firstCluster, false, 0);
+            state->depth = 0;
+            state->phase = AFATFS_CHDIR_PARENT_FAT_DOTDOT;
+        }
+    }
+    for (unsigned budget = 0; budget < AFATFS_CHDIR_PARENT_POLL_BUDGET; budget++) {
+        uint8_t *raw;
+        afatfsDirEntryPointer_t position;
+        afatfsOperationStatus_e status;
+        switch (state->phase) {
+            case AFATFS_CHDIR_PARENT_FAT_DOTDOT: {
+                // The second entry of a FAT subdirectory is "..", whose cluster is 0 for the root.
+                status = afatfs_cursorEntry(&state->cursor, &raw, &position);
+                if (status != AFATFS_OPERATION_SUCCESS) {
+                    return status == AFATFS_OPERATION_FAILURE ? afatfs_chdirParentEnd(state, afatfs.lastError)
+                                                              : status;
+                }
+                if (raw && state->cursor.offset < 2) {
+                    break;
+                }
+                const fatDirectoryEntry_t *dotdot = (const fatDirectoryEntry_t *)raw;
+                if (!raw || memcmp(dotdot->fileName, "..         ", FAT_FILENAME_LENGTH) ||
+                    !(dotdot->attrib & FAT_FILE_ATTRIBUTE_DIRECTORY)) {
+                    return afatfs_chdirParentEnd(state, AFATFS_ERROR_BAD_FILESYSTEM_HEADER);
+                }
+                uint32_t parent = ((uint32_t)dotdot->firstClusterHigh << 16) | dotdot->firstClusterLow;
+                bool root = !parent || parent == afatfs.rootDirectoryCluster;
+                if (!state->depth) {
+                    if (root) {
+                        state->phase = AFATFS_CHDIR_PARENT_ROOT;
+                        break;
+                    }
+                    // Next, the parent's own ".." names the grandparent that holds the parent's entry.
+                    state->target = parent;
+                    state->depth = 1;
+                    afatfs_cursorInit(&state->cursor, parent, false, 0);
+                    break;
+                }
+                state->depth = 0;
+                afatfs_cursorInit(&state->cursor, root ? 0 : parent, false, 0);
+                memset(&state->finder, 0, sizeof(state->finder));
+                state->phase = AFATFS_CHDIR_PARENT_SCAN;
+                break;
+            }
+            case AFATFS_CHDIR_PARENT_SCAN:
+            case AFATFS_CHDIR_PARENT_NAME: {
+                afatfsDirectoryCursor_t before = state->cursor;
+                status = afatfs_cursorEntry(&state->cursor, &raw, &position);
+                if (status != AFATFS_OPERATION_SUCCESS) {
+                    return status == AFATFS_OPERATION_FAILURE ? afatfs_chdirParentEnd(state, afatfs.lastError)
+                                                              : status;
+                }
+                if (!state->finder.remaining) {
+                    state->setStart = before;
+                }
+                if (!raw || !raw[0]) {
+                    if (state->phase == AFATFS_CHDIR_PARENT_SCAN && state->depth) {
+                        // Back to the directory that holds this one, past this directory's entry set.
+                        state->cursor = state->frames[--state->depth];
+                        memset(&state->finder, 0, sizeof(state->finder));
+                        state->skip = true;
+                        break;
+                    }
+                    return afatfs_chdirParentEnd(
+                        state, state->truncated ? AFATFS_ERROR_UNSUPPORTED : AFATFS_ERROR_NOT_FOUND);
+                }
+                afatfsDirEntry_t *entry = &state->finder.entry;
+#ifdef ASYNCFS_ENABLE_EXFAT
+                if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
+                    status = afatfs_findDecodeExFat(&state->finder, raw);
+                } else
+#endif
+                {
+                    status = afatfs_findDecodeFat(&state->finder, (fatDirectoryEntry_t *)raw);
+                }
+                if (status == AFATFS_OPERATION_FAILURE) {
+                    if (afatfs.lastError != AFATFS_ERROR_UNSUPPORTED || state->phase == AFATFS_CHDIR_PARENT_NAME) {
+                        return afatfs_chdirParentEnd(state, afatfs.lastError);
+                    }
+                    // A name outside ASCII cannot be searched below; report it if the parent is not found.
+                    state->truncated = true;
+                    state->skip = false;
+                    break;
+                }
+                if (status != AFATFS_OPERATION_SUCCESS || entry->kind != AFATFS_DIR_ENTRY_FILE ||
+                    !(entry->attrib & FAT_FILE_ATTRIBUTE_DIRECTORY)) {
+                    break;
+                }
+                if (state->phase == AFATFS_CHDIR_PARENT_NAME) {
+                    // entry->name is the parent's; the cursor still describes the grandparent.
+                    state->phase = AFATFS_CHDIR_PARENT_OPEN;
+                    break;
+                }
+                if (state->skip) {
+                    state->skip = false;
+                    break;
+                }
+                if (entry->firstCluster == state->target) {
+                    if (afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_EXFAT) {
+                        // FAT searched the grandparent for the parent itself.
+                        state->phase = AFATFS_CHDIR_PARENT_OPEN;
+                    } else if (!state->depth) {
+                        state->phase = AFATFS_CHDIR_PARENT_ROOT;
+                    } else {
+                        state->cursor = state->frames[state->depth - 1];
+                        memset(&state->finder, 0, sizeof(state->finder));
+                        state->phase = AFATFS_CHDIR_PARENT_NAME;
+                    }
+                    break;
+                }
+#ifdef ASYNCFS_ENABLE_EXFAT
+                if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT && entry->firstCluster) {
+                    if (state->depth == AFATFS_CHDIR_PARENT_DEPTH) {
+                        state->truncated = true;
+                        break;
+                    }
+                    state->frames[state->depth++] = state->setStart;
+                    afatfs_cursorInit(&state->cursor, entry->firstCluster, entry->contiguous,
+                        state->finder.dataSize / afatfs_clusterSize());
+                    memset(&state->finder, 0, sizeof(state->finder));
+                }
+#endif
+                break;
+            }
+            case AFATFS_CHDIR_PARENT_OPEN: {
+                if (afatfs.cwdWalkMutex || afatfs_fileIsBusy(cwd)) {
+                    return AFATFS_OPERATION_IN_PROGRESS;
+                }
+                bool freeHandle = false;
+                for (unsigned index = 0; index < AFATFS_MAX_OPEN_FILES; index++) {
+                    if (afatfs.openFiles[index].type == AFATFS_FILE_TYPE_NONE) {
+                        freeHandle = true;
+                    }
+                }
+                if (!freeHandle) {
+                    return AFATFS_OPERATION_IN_PROGRESS;
+                }
+                // The grandparent becomes the working directory, only to look the parent up by name.
+                bool root = state->cursor.root16 || state->cursor.firstCluster == afatfs.rootDirectoryCluster;
+                if (!afatfs_chdir(NULL)) {
+                    return AFATFS_OPERATION_IN_PROGRESS;
+                }
+                if (!root) {
+                    cwd->type = AFATFS_FILE_TYPE_DIRECTORY;
+                    cwd->firstCluster = state->cursor.firstCluster;
+                    afatfs_fileRewind(cwd);
+#ifdef ASYNCFS_ENABLE_EXFAT
+                    if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
+                        cwd->exfatNoFatChain = state->cursor.contiguous;
+                        cwd->exfatAllocationExact = state->cursor.contiguous;
+                        cwd->physicalSize = state->cursor.clusters * afatfs_clusterSize();
+                    }
+#endif
+                }
+                state->openDone = false;
+                state->opened = NULL;
+                if (!afatfs_fopen(state->finder.entry.name, "r", afatfs_chdirParentOpened, state)) {
+                    afatfsError_e error = afatfs.lastError ? afatfs.lastError : AFATFS_ERROR_BUSY;
+                    afatfs_chdir(NULL);
+                    return afatfs_chdirParentEnd(state, error);
+                }
+                state->phase = AFATFS_CHDIR_PARENT_WAIT;
+                break;
+            }
+            case AFATFS_CHDIR_PARENT_WAIT:
+                if (!state->openDone) {
+                    return AFATFS_OPERATION_IN_PROGRESS;
+                }
+                if (!state->opened) {
+                    afatfsError_e error = afatfs.lastError ? afatfs.lastError : AFATFS_ERROR_NOT_FOUND;
+                    afatfs_chdir(NULL);
+                    return afatfs_chdirParentEnd(state, error);
+                }
+                state->phase = AFATFS_CHDIR_PARENT_ENTER;
+                break;
+            case AFATFS_CHDIR_PARENT_ENTER:
+                if (!afatfs_chdir(state->opened) || !afatfs_fclose(state->opened, NULL, NULL)) {
+                    return AFATFS_OPERATION_IN_PROGRESS;
+                }
+                return afatfs_chdirParentEnd(state, AFATFS_ERROR_NONE);
+            case AFATFS_CHDIR_PARENT_ROOT:
+                if (!afatfs_chdir(NULL)) {
+                    return AFATFS_OPERATION_IN_PROGRESS;
+                }
+                return afatfs_chdirParentEnd(state, AFATFS_ERROR_NONE);
+            default:
+                return afatfs_chdirParentEnd(state, AFATFS_ERROR_INVALID_PARAMETER);
+        }
+    }
+    return AFATFS_OPERATION_IN_PROGRESS;
 }
 
 // Special, mutex-guarded findFirst variant for internal use. Returns AFATFS_OPERATION_FAILURE if
@@ -6235,11 +7026,11 @@ void afatfs_findFirst(afatfsFilePtr_t directory, afatfsFinder_t *finder)
  * or AFATFS_OPERATION_FAILURE on error.
  */
 static afatfsOperationStatus_e afatfs_findFirstCWD(
-    afatfsFile_t *directory, afatfsFinder_t *finder, afatfsFile_t *caller)
+    afatfsFile_t *directory, afatfsDirEntryPointer_t *finder, afatfsFile_t *caller)
 {
     if (afatfs.cwdWalkMutex == NULL) {
         afatfs.cwdWalkMutex = caller;
-        afatfs_findFirst(directory, finder);
+        afatfs_findFirstRaw(directory, finder);
         return AFATFS_OPERATION_SUCCESS;
     } else {
         return AFATFS_OPERATION_FAILURE;
@@ -6343,6 +7134,11 @@ doMore:
             if (afatfs.cwdWalkMutex == directory) {
                 afatfs_findLastCWD(&afatfs.currentDirectory);
             }
+            if (directory->firstCluster == 0 && directory != &afatfs.currentDirectory) {
+                // A new directory that never received its first cluster was never handed to the caller.
+                afatfs_fileError(directory, AFATFS_ERROR_NO_SPACE);
+                directory->type = AFATFS_FILE_TYPE_NONE;
+            }
 
             if (opState->callback) {
                 opState->callback(NULL, opState->user);
@@ -6417,7 +7213,7 @@ static afatfsOperationStatus_e afatfs_extendSubdirectory(
  * good
  * as the life of the cache, so don't dawdle.
  *
- * Before the first call to this function, call afatfs_findFirst() on the directory.
+ * Before the first call to this function, call afatfs_findFirstRaw() on the directory.
  *
  * The directory sector in the cache is marked as dirty, so any changes written through to the entry will be
  * flushed out
@@ -6434,7 +7230,7 @@ static afatfsOperationStatus_e afatfs_extendSubdirectory(
  * or AFATFS_OPERATION_FAILURE on error.
  */
 static afatfsOperationStatus_e afatfs_allocateDirectoryEntry(
-    afatfsFilePtr_t directory, fatDirectoryEntry_t **dirEntry, afatfsFinder_t *finder)
+    afatfsFilePtr_t directory, fatDirectoryEntry_t **dirEntry, afatfsDirEntryPointer_t *finder)
 {
     afatfsOperationStatus_e result;
 
@@ -6442,7 +7238,7 @@ static afatfsOperationStatus_e afatfs_allocateDirectoryEntry(
         return AFATFS_OPERATION_IN_PROGRESS;
     }
 
-    while ((result = afatfs_findNext(directory, finder, dirEntry)) == AFATFS_OPERATION_SUCCESS) {
+    while ((result = afatfs_findNextRaw(directory, finder, dirEntry)) == AFATFS_OPERATION_SUCCESS) {
         if (*dirEntry) {
             if (fat_isAvailableEntry(*dirEntry, afatfs.fileSystemType)) {
                 afatfs_cacheSectorMarkDirty(afatfs_getCacheDescriptorForBuffer((uint8_t *)*dirEntry));
@@ -7003,7 +7799,7 @@ doMore:
             break;
         case AFATFS_CREATEFILE_PHASE_FIND_FILE:
             do {
-                status = afatfs_findNext(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
+                status = afatfs_findNextRaw(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
 
                 switch (status) {
                     case AFATFS_OPERATION_SUCCESS:
@@ -7602,7 +8398,9 @@ static afatfsFilePtr_t afatfs_createFile(
 #ifdef ASYNCFS_ENABLE_EXFAT
         if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
             size_t length = strlen(name);
-            bool valid = length > 0 && length < FAT_LONG_FILENAME_LENGTH && strcmp(name, "..") != 0;
+            // Same component rules as FAT long names: no "..", and no trailing period or space.
+            bool valid = length > 0 && length < FAT_LONG_FILENAME_LENGTH && strcmp(name, "..") != 0 &&
+                name[length - 1] != '.' && name[length - 1] != ' ';
             for (size_t n = 0; n < length; n++) {
                 unsigned char ch = (unsigned char)name[n];
                 if (ch < AFATFS_ASCII_FIRST_PRINTABLE || ch >= AFATFS_ASCII_DELETE || strchr("\"*/:<>?\\|", ch)) {
@@ -9834,27 +10632,15 @@ afatfsOperationStatus_e afatfs_fstat(afatfsFilePtr_t file, afatfsFileInfo_t *inf
         info->created = ((uint32_t)primary->creationDate << 16) | primary->creationTime;
         info->modified = ((uint32_t)primary->lastWriteDate << 16) | primary->lastWriteTime;
         info->accessed = ((uint32_t)primary->lastAccessDate << 16) | primary->lastAccessTime;
-        for (unsigned n = 0; n < stream->nameLength; n++) {
-            // Name entries are not kept in RAM: read them through the cache, restarting after a miss.
-            uint8_t *sector;
-            afatfsDirEntryPointer_t position = afatfs_exfatGetPosition(file, 2 + n / AFATFS_EXFAT_NAME_UNITS_PER_ENTRY);
-            afatfsOperationStatus_e status = afatfs_cacheSector(
-                position.sectorNumberPhysical, &sector, AFATFS_CACHE_READ | AFATFS_CACHE_METADATA, 0);
-            if (status != AFATFS_OPERATION_SUCCESS) {
-                return status;
-            }
-            const uint8_t *buffer =
-                sector + position.entryIndex * FAT_DIRECTORY_ENTRY_SIZE + 2 + n % AFATFS_EXFAT_NAME_UNITS_PER_ENTRY * 2;
-            if (buffer[1] || buffer[0] >= AFATFS_ASCII_CODEPOINT_COUNT) {
-                return afatfs_apiError(AFATFS_ERROR_UNSUPPORTED);
-            }
-            info->name[n] = (char)buffer[0];
+        afatfsOperationStatus_e status = afatfs_exfatFileName(file, info->name);
+        if (status != AFATFS_OPERATION_SUCCESS) {
+            return status;
         }
     } else
 #endif
     {
         fatDirectoryEntry_t *entry;
-        if (!afatfs_fGetFileInfo(file, &entry)) {
+        if (!afatfs_fGetFileInfoRaw(file, &entry)) {
             return AFATFS_OPERATION_IN_PROGRESS;
         }
         if (entry) {
@@ -9863,7 +10649,7 @@ afatfsOperationStatus_e afatfs_fstat(afatfsFilePtr_t file, afatfsFileInfo_t *inf
                 afatfs_apiFatInfo(info, entry, false);
             }
             if (file->lfnEntryCount && file->lfnAscii) {
-                afatfsOperationStatus_e status = afatfs_lfnFileName(file, info);
+                afatfsOperationStatus_e status = afatfs_lfnFileName(file, info, info->name);
                 if (status == AFATFS_OPERATION_FAILURE) {
                     file->lfnOutput = NULL;
                     file->lfnProgress = 0;
@@ -9888,6 +10674,10 @@ afatfsOperationStatus_e afatfs_fstat(afatfsFilePtr_t file, afatfsFileInfo_t *inf
     info->size = file->type == AFATFS_FILE_TYPE_NORMAL ? file->logicalSize : 0;
     info->validSize = info->size;
     afatfs_exfatAdjustFileInfo(file, info);
+    if (file->type != AFATFS_FILE_TYPE_NORMAL) {
+        // A FAT directory records no size, so neither filesystem reports a directory allocation.
+        info->allocatedSize = 0;
+    }
     return AFATFS_OPERATION_SUCCESS;
 }
 
@@ -9926,58 +10716,7 @@ static void afatfs_apiDirectory(afatfsDirectory_t *dir, afatfsFilePtr_t file)
 static afatfsOperationStatus_e afatfs_apiDirectoryEntry(
     afatfsDirectory_t *dir, uint8_t **entry, afatfsDirEntryPointer_t *position)
 {
-    afatfsDirectoryCursor_t *cursor = &dir->cursor;
-    if (cursor->ended) {
-        *entry = NULL;
-        return AFATFS_OPERATION_SUCCESS;
-    }
-    uint32_t sectorOffset = cursor->offset / 16;
-    uint32_t sector;
-    if (cursor->root16) {
-        if (sectorOffset >= afatfs.rootDirectorySectors) {
-            cursor->ended = true;
-            *entry = NULL;
-            return AFATFS_OPERATION_SUCCESS;
-        }
-        sector = afatfs.clusterStartSector - afatfs.rootDirectorySectors + sectorOffset;
-    } else {
-        uint32_t wanted = sectorOffset / afatfs.sectorsPerCluster;
-        if (wanted >= afatfs.numClusters) {
-            return afatfs_apiError(AFATFS_ERROR_BAD_FILESYSTEM_HEADER);
-        }
-        while (cursor->clusterIndex < wanted) {
-            uint32_t next;
-            if (cursor->contiguous) {
-                next = cursor->clusterIndex + 1 >= cursor->clusters ? 0xFFFFFFFF : cursor->cluster + 1;
-            } else {
-                afatfsOperationStatus_e status = afatfs_FATGetNextCluster(0, cursor->cluster, &next);
-                if (status != AFATFS_OPERATION_SUCCESS) {
-                    return status;
-                }
-            }
-            if (afatfs_FATIsEndOfChainMarker(next)) {
-                cursor->ended = true;
-                *entry = NULL;
-                return AFATFS_OPERATION_SUCCESS;
-            }
-            cursor->cluster = next;
-            cursor->clusterIndex++;
-        }
-        if (cursor->cluster < 2 || cursor->cluster - 2 >= afatfs.numClusters) {
-            return afatfs_apiError(AFATFS_ERROR_BAD_FILESYSTEM_HEADER);
-        }
-        sector = afatfs_fileClusterToPhysical(cursor->cluster, sectorOffset % afatfs.sectorsPerCluster);
-    }
-    uint8_t *buffer;
-    afatfsOperationStatus_e status = afatfs_cacheSector(sector, &buffer, AFATFS_CACHE_READ, 0);
-    if (status != AFATFS_OPERATION_SUCCESS) {
-        return status;
-    }
-    position->sectorNumberPhysical = sector;
-    position->entryIndex = (int16_t)(cursor->offset % 16);
-    *entry = buffer + position->entryIndex * 32;
-    cursor->offset++;
-    return AFATFS_OPERATION_SUCCESS;
+    return afatfs_cursorEntry(&dir->cursor, entry, position);
 }
 
 /**
@@ -10148,6 +10887,23 @@ static afatfsOperationStatus_e afatfs_apiReadDirectory(afatfsDirectory_t *dir, a
 }
 
 /**
+ * @brief Advance directory enumeration, keeping the native allocation fields that internal path walks follow.
+ * @param dir Compatibility directory iterator, updated as entries are consumed.
+ * @param info Destination for decoded file or volume information.
+ * @return Success with an empty info name at end-of-directory, pending status on cache wait, or failure.
+ *
+ * @note Available when ASYNCFS_ENABLE_FATFS_API is enabled.
+ */
+static afatfsOperationStatus_e afatfs_apiReaddirStep(afatfsDirectory_t *dir, afatfsFileInfo_t *info)
+{
+    afatfsOperationStatus_e status = afatfs_apiReadDirectory(dir, info);
+    if (dir && dir->generation == afatfs_mediaGeneration) {
+        dir->reading = status == AFATFS_OPERATION_IN_PROGRESS;
+    }
+    return status;
+}
+
+/**
  * @brief Read the next compatibility directory item without blocking on missing sectors.
  * @param dir Compatibility directory iterator, updated as entries are consumed.
  * @param info Destination for decoded file or volume information.
@@ -10157,9 +10913,10 @@ static afatfsOperationStatus_e afatfs_apiReadDirectory(afatfsDirectory_t *dir, a
  */
 afatfsOperationStatus_e afatfs_readdir(afatfsDirectory_t *dir, afatfsFileInfo_t *info)
 {
-    afatfsOperationStatus_e status = afatfs_apiReadDirectory(dir, info);
-    if (dir && dir->generation == afatfs_mediaGeneration) {
-        dir->reading = status == AFATFS_OPERATION_IN_PROGRESS;
+    afatfsOperationStatus_e status = afatfs_apiReaddirStep(dir, info);
+    if (status == AFATFS_OPERATION_SUCCESS && (info->attributes & FAT_FILE_ATTRIBUTE_DIRECTORY)) {
+        // A FAT directory records no size, so neither filesystem reports a directory allocation.
+        info->allocatedSize = 0;
     }
     return status;
 }
@@ -10966,8 +11723,9 @@ static void afatfs_apiLabel(afatfsRequest_t *request)
             if (afatfs.fileSystemType == FAT_FILESYSTEM_TYPE_EXFAT) {
                 entry[0] = EXFAT_DIR_VLABEL;
                 entry[1] = (uint8_t)strlen(request->name);
+                // Stored in upper case, as FAT labels are, so both filesystems report the same label.
                 for (unsigned n = 0; request->name[n]; n++) {
-                    entry[2 + n * 2] = (uint8_t)request->name[n];
+                    entry[2 + n * 2] = (uint8_t)afatfs_apiUpper((uint8_t)request->name[n]);
                 }
             } else {
                 memset(entry, ' ', 11);
@@ -11010,7 +11768,8 @@ static void afatfs_apiCwd(afatfsRequest_t *request)
         afatfs_apiDirectory(&request->directory, NULL);
         request->phase = 1;
     }
-    afatfsOperationStatus_e status = afatfs_readdir(&request->directory, &request->info);
+    // The internal step keeps the exFAT directory allocation that the path walk follows.
+    afatfsOperationStatus_e status = afatfs_apiReaddirStep(&request->directory, &request->info);
     if (status == AFATFS_OPERATION_FAILURE) {
         afatfs_apiFinish(afatfs.lastError);
         return;
@@ -11228,7 +11987,7 @@ static void afatfs_apiRename(afatfsRequest_t *request)
 #endif
         {
             fatDirectoryEntry_t *entry;
-            if (!afatfs_fGetFileInfo(source, &entry)) {
+            if (!afatfs_fGetFileInfoRaw(source, &entry)) {
                 return;
             }
             memcpy(request->scratch, entry, 32);
@@ -12853,7 +13612,7 @@ static void afatfs_lfnAlias(afatfsCreateFile_t *state)
  *
  * @note Available when ASYNCFS_ENABLE_LFN is enabled.
  */
-static void afatfs_lfnRememberStart(afatfsFilePtr_t file, const afatfsFinder_t *finder)
+static void afatfs_lfnRememberStart(afatfsFilePtr_t file, const afatfsDirEntryPointer_t *finder)
 {
     afatfsFilePtr_t directory = &afatfs.currentDirectory;
     file->lfnCluster = directory->type == AFATFS_FILE_TYPE_FAT16_ROOT_DIRECTORY ? 0 : directory->cursorCluster;
@@ -12977,21 +13736,21 @@ static afatfsOperationStatus_e afatfs_lfnDelete(afatfsFilePtr_t file)
     return AFATFS_OPERATION_SUCCESS;
 }
 
-#if ASYNCFS_ENABLE_FATFS_API
 // Caller-owned output survives cache misses; no 256-byte buffer is added to a handle.
 /**
  * @brief Recover a file's long name from its recorded directory-entry sequence.
  * @param file File handle whose cursor, metadata or pending operation is accessed.
- * @param info Destination for decoded file or volume information.
+ * @param owner Caller object that owns name; progress restarts when it changes.
+ * @param name Destination with room for FAT_LONG_FILENAME_LENGTH bytes.
  * @return AFATFS_OPERATION_SUCCESS when this step completes, AFATFS_OPERATION_IN_PROGRESS while work is pending,
  * or AFATFS_OPERATION_FAILURE on error.
  *
  * @note Available when ASYNCFS_ENABLE_LFN is enabled.
  */
-static afatfsOperationStatus_e afatfs_lfnFileName(afatfsFilePtr_t file, afatfsFileInfo_t *info)
+static afatfsOperationStatus_e afatfs_lfnFileName(afatfsFilePtr_t file, const void *owner, char *name)
 {
-    if (file->lfnOutput != info) {
-        file->lfnOutput = info;
+    if (file->lfnOutput != owner) {
+        file->lfnOutput = owner;
         file->lfnProgress = 0;
     }
     while (file->lfnProgress < file->lfnEntryCount) {
@@ -13018,11 +13777,11 @@ static afatfsOperationStatus_e afatfs_lfnFileName(afatfsFilePtr_t file, afatfsFi
                 file->lfnProgress = 0;
                 return AFATFS_OPERATION_FAILURE;
             }
-            info->name[position] = (char)character;
+            name[position] = (char)character;
         }
         if (!file->lfnProgress) {
             unsigned end = ordinal * FAT_LFN_UNITS_PER_ENTRY;
-            info->name[end < FAT_LONG_FILENAME_LENGTH ? end : FAT_LONG_NAME_MAX_UNITS] = 0;
+            name[end < FAT_LONG_FILENAME_LENGTH ? end : FAT_LONG_NAME_MAX_UNITS] = 0;
         }
         file->lfnProgress++;
     }
@@ -13030,8 +13789,6 @@ static afatfsOperationStatus_e afatfs_lfnFileName(afatfsFilePtr_t file, afatfsFi
     file->lfnProgress = 0;
     return AFATFS_OPERATION_SUCCESS;
 }
-
-#endif
 
 /**
  * @brief Advance long-name lookup, alias selection and ordered directory publication.
@@ -13059,7 +13816,7 @@ static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file)
                 break;
             case AFATFS_CREATEFILE_PHASE_FIND_FILE:
             case AFATFS_CREATEFILE_PHASE_CREATE_NEW_FILE: {
-                status = afatfs_findNext(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
+                status = afatfs_findNextRaw(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
                 if (status != AFATFS_OPERATION_SUCCESS) {
                     return status;
                 }
@@ -13068,7 +13825,7 @@ static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file)
                     if (finding && !(file->mode & AFATFS_FILE_MODE_CREATE)) {
                         return AFATFS_OPERATION_FAILURE;
                     }
-                    afatfs_findFirst(&afatfs.currentDirectory, &file->directoryEntryPos);
+                    afatfs_findFirstRaw(&afatfs.currentDirectory, &file->directoryEntryPos);
                     memset(&state->scan.lfn, 0, sizeof(state->scan.lfn));
                     if (finding) {
                         state->phase = AFATFS_CREATEFILE_PHASE_CREATE_NEW_FILE;
@@ -13133,7 +13890,7 @@ static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file)
                             return AFATFS_OPERATION_FAILURE;
                         }
                         afatfs_lfnAlias(state);
-                        afatfs_findFirst(&afatfs.currentDirectory, &file->directoryEntryPos);
+                        afatfs_findFirstRaw(&afatfs.currentDirectory, &file->directoryEntryPos);
                     } else {
                         uint32_t cluster = ((uint32_t)entry->firstClusterHigh << 16) | entry->firstClusterLow;
                         if (entry->fileSize > UINT32_MAX - afatfs_clusterSize() + 1 ||
@@ -13161,7 +13918,7 @@ static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file)
                 if (afatfs_fileIsBusy(&afatfs.currentDirectory)) {
                     return AFATFS_OPERATION_IN_PROGRESS;
                 }
-                status = afatfs_findNext(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
+                status = afatfs_findNextRaw(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
                 if (status != AFATFS_OPERATION_SUCCESS) {
                     return status;
                 }
@@ -13264,34 +14021,6 @@ static afatfsOperationStatus_e afatfs_createLfnContinue(afatfsFilePtr_t file)
 #endif
 
 /* ==================== exFAT ==================== */
-
-/**
- * @brief Read the exFAT stream information associated with an open file.
- * @param file File handle whose cursor, metadata or pending operation is accessed.
- * @param entry Receives a borrowed pointer into the file handle, or NULL when no entry set is stored; do not
- * retain it across handle mutation or close.
- * @param stream Receives the borrowed stream entry in the file handle, or NULL when no entry set is stored;
- * lifetime matches entry.
- * @return True when the stored exFAT entries have been returned; false for other filesystems, a busy file or a
- * build without exFAT.
- */
-bool afatfs_fGetExFatFileInfo(afatfsFilePtr_t file, const exFatFileEntry_t **entry, const exFatStreamEntry_t **stream)
-{
-#ifdef ASYNCFS_ENABLE_EXFAT
-    if (afatfs.fileSystemType != FAT_FILESYSTEM_TYPE_EXFAT || afatfs_fileIsBusy(file)) {
-        return false;
-    }
-    *entry = file->exfatEntryCount ? (const exFatFileEntry_t *)file->exfatEntries : NULL;
-    *stream =
-        file->exfatEntryCount ? (const exFatStreamEntry_t *)(file->exfatEntries + FAT_DIRECTORY_ENTRY_SIZE) : NULL;
-    return true;
-#else
-    (void)file;
-    (void)entry;
-    (void)stream;
-    return false;
-#endif
-}
 
 #ifdef ASYNCFS_ENABLE_EXFAT
 /**
@@ -14207,7 +14936,7 @@ static afatfsOperationStatus_e afatfs_createExFatContinue(afatfsFilePtr_t file)
                 createState->phase = AFATFS_CREATEFILE_PHASE_FIND_FILE;
                 break;
             case AFATFS_CREATEFILE_PHASE_FIND_FILE:
-                status = afatfs_findNext(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
+                status = afatfs_findNextRaw(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
                 if (status != AFATFS_OPERATION_SUCCESS) {
                     return status;
                 }
@@ -14215,7 +14944,7 @@ static afatfsOperationStatus_e afatfs_createExFatContinue(afatfsFilePtr_t file)
                     if (!(file->mode & AFATFS_FILE_MODE_CREATE)) {
                         goto failure;
                     }
-                    afatfs_findFirst(&afatfs.currentDirectory, &file->directoryEntryPos);
+                    afatfs_findFirstRaw(&afatfs.currentDirectory, &file->directoryEntryPos);
                     createState->location.exfat.entriesRead = 0;
                     createState->directoryEnd = false;
                     createState->location.exfat.entryCount = (uint8_t)(2 +
@@ -14257,8 +14986,25 @@ static afatfsOperationStatus_e afatfs_createExFatContinue(afatfsFilePtr_t file)
                     }
                     afatfs_exfatSetPosition(file, n, &file->directoryEntryPos);
                     if (createState->location.exfat.entriesRead == file->exfatEntryCount) {
-                        int match = afatfs_exfatFinishEntrySet(
-                            file, name, createState->location.exfat.checksum, createState->location.exfat.verdict);
+                        int match = 0;
+#if ASYNCFS_ENABLE_FATFS_API
+                        // Like FAT, a rename may resolve the new spelling to its own source (a case change):
+                        // the source set never conflicts, and the normal publish/delete flow replaces it.
+                        bool renameSource = false;
+                        if ((file->mode & AFATFS_FILE_MODE_EXCLUSIVE_CREATE) && afatfs_request &&
+                            afatfs_request->operation == AFATFS_API_RENAME && afatfs_request->file &&
+                            afatfs_request->file != file) {
+                            afatfsDirEntryPointer_t own = afatfs_exfatGetPosition(afatfs_request->file, 0);
+                            afatfsDirEntryPointer_t found = afatfs_exfatGetPosition(file, 0);
+                            renameSource = own.sectorNumberPhysical == found.sectorNumberPhysical &&
+                                own.entryIndex == found.entryIndex;
+                        }
+                        if (!renameSource)
+#endif
+                        {
+                            match = afatfs_exfatFinishEntrySet(file, name, createState->location.exfat.checksum,
+                                createState->location.exfat.verdict);
+                        }
                         if (match < 0) {
                             goto failure;
                         }
@@ -14280,7 +15026,7 @@ static afatfsOperationStatus_e afatfs_createExFatContinue(afatfsFilePtr_t file)
                 if (afatfs_fileIsBusy(&afatfs.currentDirectory)) {
                     return AFATFS_OPERATION_IN_PROGRESS;
                 }
-                status = afatfs_findNext(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
+                status = afatfs_findNextRaw(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
                 if (status != AFATFS_OPERATION_SUCCESS) {
                     return status;
                 }
@@ -14308,7 +15054,7 @@ static afatfsOperationStatus_e afatfs_createExFatContinue(afatfsFilePtr_t file)
             case AFATFS_CREATEFILE_PHASE_WRITE_FILE_ATTRIB:
                 if (createState->directoryEnd) {
                     afatfsDirEntryPointer_t previous = file->directoryEntryPos;
-                    status = afatfs_findNext(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
+                    status = afatfs_findNextRaw(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
                     if (status != AFATFS_OPERATION_SUCCESS) {
                         return status;
                     }
@@ -14334,6 +15080,9 @@ static afatfsOperationStatus_e afatfs_createExFatContinue(afatfsFilePtr_t file)
                     uint32_t timeStamp = afatfs_fatTime();
                     primary->creationDate = timeStamp >> 16;
                     primary->creationTime = timeStamp & 0xFFFF;
+                    // Like a new FAT entry, the set starts with a valid modification time equal to its creation.
+                    primary->lastWriteDate = primary->creationDate;
+                    primary->lastWriteTime = primary->creationTime;
                     stream->type = EXFAT_DIR_STREAM;
                     stream->flags = 1; // New files use FAT chains; existing NoFatChain files are handled on open.
                     file->exfatAllocationExact = true; // Empty, newly created stream; no hidden allocation.
@@ -14457,14 +15206,14 @@ static afatfsOperationStatus_e afatfs_exfatMountContinue(void)
                 ++afatfs.initState.exfat.progress.boot.offset;
             }
             afatfs_chdir(NULL);
-            afatfs_findFirst(&afatfs.currentDirectory, &afatfs.initState.exfat.progress.directory.finder);
+            afatfs_findFirstRaw(&afatfs.currentDirectory, &afatfs.initState.exfat.progress.directory.finder);
             afatfs.initState.exfat.progress.directory.entriesRead = 0;
             afatfs.exfatMountPhase = 1;
             return AFATFS_OPERATION_IN_PROGRESS;
         case 1: // Metadata entries may occur anywhere in a fragmented root directory.
             for (;;) {
                 fatDirectoryEntry_t *entry;
-                status = afatfs_findNext(
+                status = afatfs_findNextRaw(
                     &afatfs.currentDirectory, &afatfs.initState.exfat.progress.directory.finder, &entry);
                 if (status != AFATFS_OPERATION_SUCCESS) {
                     return status;
@@ -15920,12 +16669,12 @@ static afatfsOperationStatus_e afatfs_fatJournalMount(void)
                 journalState->lifecycle.initPhase = AFATFS_JOURNAL_INIT_FAT_READ_MIRROR_STATUS;
             } else {
                 journalState->lifecycle.initPhase = AFATFS_JOURNAL_INIT_FAT_FIND_FILE;
-                afatfs_findFirst(&afatfs.currentDirectory, &file->directoryEntryPos);
+                afatfs_findFirstRaw(&afatfs.currentDirectory, &file->directoryEntryPos);
             }
             break;
         case AFATFS_JOURNAL_INIT_FAT_FIND_FILE: {
             fatDirectoryEntry_t *entry;
-            status = afatfs_findNext(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
+            status = afatfs_findNextRaw(&afatfs.currentDirectory, &file->directoryEntryPos, &entry);
             if (status != AFATFS_OPERATION_SUCCESS) {
                 return status;
             }

@@ -80,7 +80,7 @@ static bool continueTesting()
 {
     char filenameBuffer[13];
     afatfsOperationStatus_e status;
-    fatDirectoryEntry_t *dirEntry;
+    afatfsDirEntry_t *dirEntry;
 
     switch (testStage) {
         case TEST_STAGE_IDLE:
